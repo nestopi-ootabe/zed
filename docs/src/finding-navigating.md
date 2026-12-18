@@ -57,6 +57,21 @@ Both actions are also available in the editor's right-click menu.
 The modal's width can be changed via the `call_hierarchy.modal_max_width` setting.
 This requires the language server to support call hierarchy.
 
+## Code Map {#code-map}
+
+To trace a call across several classes, place the cursor on a class, method, or function and choose **Open Code Map** from the editor's right-click menu. You can also run {#action call_hierarchy::OpenCodeMap} from the [command palette](./command-palette.md).
+
+The original symbol stays in the map as you explore. Arrows connect the specific members involved in each relationship. `R` marks a read, `W` a write, and `RW` both. A `Ref` arrow to a class heading shows a type reference, such as a field declared with that type.
+
+- Double-click a card on the left to see who uses it, or a card on the right to see its dependencies. Double-click again to collapse that branch.
+- Select a member to highlight its connections. Switch to **Path** to hide unrelated branches. Use **Calls**, **Reads**, and **Writes** to focus on one kind of relationship.
+- Drag the background to pan. Click a name above the map to return to that point in the path. A return arrow on a card takes you back to the earlier occurrence of a symbol in a cycle.
+- Select a member and choose **Open usage** to see a use site or **Go to symbol** to jump to the member itself.
+
+For example, open the map on `WeaponSystem`, then double-click `PlayerInput` on the left. If `Controller` calls `PlayerInput.onFire`, you can follow the path from `Controller` through `PlayerInput` to `WeaponSystem.fire`.
+
+Results depend on the symbols, calls, references, and definitions your language server provides. The map shows static relationships. It can't determine which branches run at runtime. Use **Refresh** after editing the code.
+
 ## Outline Panel
 
 The Outline Panel ({#kb outline_panel::ToggleFocus}) shows a persistent tree view of symbols in the current file. It's especially useful with [multibuffers](./multibuffers.md) for navigating search results or diagnostics.

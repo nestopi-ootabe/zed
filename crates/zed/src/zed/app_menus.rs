@@ -256,6 +256,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                     "Find All References",
                     editor::actions::FindAllReferences::default(),
                 ),
+                MenuItem::action("Open Code Map", call_hierarchy::OpenCodeMap),
                 MenuItem::action("Show Incoming Calls", call_hierarchy::ShowIncomingCalls),
                 MenuItem::action("Show Outgoing Calls", call_hierarchy::ShowOutgoingCalls),
                 MenuItem::separator(),

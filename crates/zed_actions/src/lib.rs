@@ -814,7 +814,13 @@ actions!(
 );
 actions!(
     call_hierarchy,
-    [ShowIncomingCalls, ShowOutgoingCalls, ToggleDirection]
+    [
+        /// Opens a map of the selected symbol's callers and dependencies.
+        OpenCodeMap,
+        ShowIncomingCalls,
+        ShowOutgoingCalls,
+        ToggleDirection
+    ]
 );
 
 pub mod debug_panel {

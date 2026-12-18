@@ -1,3 +1,5 @@
+mod code_map;
+
 use std::{ops::Range, path::PathBuf, sync::Arc};
 
 use editor::{
@@ -23,7 +25,7 @@ use ui::{
 };
 use util::{ResultExt, paths::PathExt};
 use workspace::{DismissDecision, ModalView, Workspace};
-pub use zed_actions::{ShowIncomingCalls, ShowOutgoingCalls, ToggleDirection};
+pub use zed_actions::{OpenCodeMap, ShowIncomingCalls, ShowOutgoingCalls, ToggleDirection};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum CallHierarchyMode {
@@ -167,6 +169,16 @@ impl CallHierarchyView {
     fn register(editor: &mut Editor, _: Option<&mut Window>, cx: &mut Context<Editor>) {
         if editor.mode().is_full() {
             let handle = cx.entity().downgrade();
+            editor
+                .register_action({
+                    let handle = handle.clone();
+                    move |_: &OpenCodeMap, window, cx| {
+                        if let Some(editor) = handle.upgrade() {
+                            code_map::open(editor, window, cx);
+                        }
+                    }
+                })
+                .detach();
             editor
                 .register_action({
                     let handle = handle.clone();
@@ -3131,7 +3143,7 @@ mod tests {
         });
     }
 
-    fn init_test(cx: &mut TestAppContext) {
+    pub(super) fn init_test(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let _state = AppState::test(cx);
             init(cx);
@@ -3185,7 +3197,7 @@ mod tests {
         Arc::new(language)
     }
 
-    fn make_lsp_call_hierarchy_item(
+    pub(super) fn make_lsp_call_hierarchy_item(
         name: &str,
         uri: lsp::Uri,
         line: u32,
@@ -3271,7 +3283,7 @@ mod tests {
         })
     }
 
-    async fn setup_modal_test<'a>(
+    pub(super) async fn setup_modal_test<'a>(
         source_text: &str,
         cx: &'a mut TestAppContext,
     ) -> (
@@ -3288,7 +3300,7 @@ mod tests {
         (workspace, fake_server, test_uri, cx)
     }
 
-    fn call_hierarchy_adapter(
+    pub(super) fn call_hierarchy_adapter(
         initializer: Option<Box<dyn 'static + Send + Sync + Fn(&mut lsp::FakeLanguageServer)>>,
     ) -> FakeLspAdapter {
         FakeLspAdapter {
@@ -3301,7 +3313,7 @@ mod tests {
         }
     }
 
-    async fn open_modal_test_editor<'a>(
+    pub(super) async fn open_modal_test_editor<'a>(
         source_text: &str,
         adapters: Vec<FakeLspAdapter>,
         cx: &'a mut TestAppContext,
