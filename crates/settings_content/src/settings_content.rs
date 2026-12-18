@@ -8,6 +8,7 @@ mod language_model;
 pub mod merge_from;
 mod project;
 mod serde_helper;
+mod subversion;
 mod terminal;
 mod theme;
 mod title_bar;
@@ -28,6 +29,7 @@ pub use serde_helper::{
     serialize_f32_with_two_decimal_places, serialize_optional_f32_with_two_decimal_places,
 };
 use settings_json::parse_json_with_comments;
+pub use subversion::*;
 pub use terminal::*;
 pub use theme::*;
 pub use title_bar::*;
@@ -365,6 +367,8 @@ pub struct SettingsContent {
 
     pub git_panel: Option<GitPanelSettingsContent>,
     pub git_graph: Option<GitGraphSettingsContent>,
+    /// Subversion integration on Windows.
+    pub svn: Option<SvnSettingsContent>,
 
     pub tabs: Option<ItemSettingsContent>,
     pub tab_bar: Option<TabBarSettingsContent>,
@@ -576,7 +580,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
     options: {
         call_hierarchy, command_palette, file_finder, git_panel, git_graph, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
         agent_servers, audio, auto_update, base_keymap, collaboration_panel, debugger, diagnostics,
-        git,
+        git, svn,
         global_lsp_settings, image_viewer, markdown_preview, repl, helix_mode, hide_mouse,
         journal, log, line_indicator_format, language_models, copilot, outline_panel, project_panel,
         node, proxy, reduce_motion, server_url, credentials_url, session, telemetry, terminal,

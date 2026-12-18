@@ -195,6 +195,9 @@ members = [
     "crates/sqlez_macros",
     "crates/streaming_diff",
     "crates/svg_preview",
+    "crates/svn",
+    "crates/svn_native",
+    "crates/svn_ui",
     "crates/syntax_theme",
     "crates/system_specs",
     "crates/tab_switcher",
@@ -457,6 +460,9 @@ sqlez = { path = "crates/sqlez" }
 sqlez_macros = { path = "crates/sqlez_macros" }
 streaming_diff = { path = "crates/streaming_diff" }
 svg_preview = { path = "crates/svg_preview" }
+svn = { path = "crates/svn" }
+svn_native = { path = "crates/svn_native" }
+svn_ui = { path = "crates/svn_ui" }
 syntax_theme = { path = "crates/syntax_theme" }
 system_specs = { path = "crates/system_specs" }
 tab_switcher = { path = "crates/tab_switcher" }

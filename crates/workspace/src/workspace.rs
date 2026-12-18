@@ -1700,6 +1700,7 @@ struct DispatchingKeystrokes {
 pub struct Workspace {
     weak_self: WeakEntity<Self>,
     workspace_actions: Vec<Box<dyn Fn(Div, &Workspace, &mut Window, &mut Context<Self>) -> Div>>,
+    close_checks: Vec<Box<dyn Fn(&App) -> Option<SharedString>>>,
     zoomed: Option<AnyWeakView>,
     previous_dock_drag_coordinates: Option<Point<Pixels>>,
     zoomed_position: Option<DockPosition>,
@@ -2266,6 +2267,7 @@ impl Workspace {
             _subscriptions: subscriptions,
             pane_history_timestamp,
             workspace_actions: Default::default(),
+            close_checks: Vec::new(),
             // This data will be incorrect, but it will be overwritten by the time it needs to be used.
             bounds: Default::default(),
             centered_layout: false,
@@ -3875,12 +3877,20 @@ impl Workspace {
         }
     }
 
+    pub fn register_close_check(&mut self, check: impl Fn(&App) -> Option<SharedString> + 'static) {
+        self.close_checks.push(Box::new(check));
+    }
+
     pub fn prepare_to_close(
         &mut self,
         close_intent: CloseIntent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<bool>> {
+        if let Some(message) = self.close_checks.iter().find_map(|check| check(cx)) {
+            drop(window.prompt(PromptLevel::Warning, &message, None, &["OK"], cx));
+            return Task::ready(Ok(false));
+        }
         let active_call = self.active_global_call();
 
         cx.spawn_in(window, async move |this, cx| {

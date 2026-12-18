@@ -139,7 +139,31 @@ impl State {
     }
 }
 
+pub trait ProjectEntryExtension {
+    fn indicator(&self, worktree: WorktreeId, path: &RelPath, cx: &App) -> Option<AnyElement>;
+    fn context_menu(
+        &self,
+        menu: ContextMenu,
+        worktree: WorktreeId,
+        path: &RelPath,
+        is_directory: bool,
+        cx: &App,
+    ) -> ContextMenu;
+}
+
+impl ProjectPanel {
+    pub fn set_entry_extension(
+        &mut self,
+        extension: Option<Box<dyn ProjectEntryExtension>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.entry_extension = extension;
+        cx.notify();
+    }
+}
+
 pub struct ProjectPanel {
+    entry_extension: Option<Box<dyn ProjectEntryExtension>>,
     project: Entity<Project>,
     fs: Arc<dyn Fs>,
     focus_handle: FocusHandle,
@@ -907,6 +931,7 @@ impl ProjectPanel {
                 clipboard: None,
                 _dragged_entry_destination: None,
                 workspace: workspace.weak_handle(),
+                entry_extension: None,
                 diagnostics: Default::default(),
                 diagnostic_counts: Default::default(),
                 diagnostic_summary_update: Task::ready(()),
@@ -1191,6 +1216,7 @@ impl ProjectPanel {
             };
 
             let has_pasteable_content = self.has_pasteable_content(cx);
+            let entry_path = entry.path.clone();
             let context_menu = ContextMenu::build(window, cx, |menu, window, cx| {
                 menu.context(self.focus_handle.clone()).map(|menu| {
                     if is_read_only {
@@ -1262,6 +1288,9 @@ impl ProjectPanel {
                                 "Copy Relative Path",
                                 Box::new(zed_actions::workspace::CopyRelativePath),
                             )
+                            .when_some(self.entry_extension.as_ref(), |menu, extension| {
+                                extension.context_menu(menu, worktree_id, &entry_path, is_dir, cx)
+                            })
                             .when(has_git_repo, |menu| {
                                 menu.separator()
                                     .when(!is_dir && self.has_git_changes(entry_id), |menu| {
@@ -6264,6 +6293,10 @@ impl ProjectPanel {
             .git_status_indicator
             .then(|| git_status_indicator(details.git_status))
             .flatten();
+        let extra_indicator = self
+            .entry_extension
+            .as_ref()
+            .and_then(|extension| extension.indicator(worktree_id, &path, cx));
 
         let id: ElementId = if is_sticky {
             SharedString::from(format!("project_panel_sticky_item_{}", entry_id.to_usize())).into()
@@ -6672,6 +6705,7 @@ impl ProjectPanel {
                     .when(
                         canonical_path.is_some()
                             || diagnostic_count.is_some()
+                            || extra_indicator.is_some()
                             || git_indicator.is_some(),
                         |this| {
                             let symlink_element = canonical_path.map(|path| {
@@ -6729,6 +6763,7 @@ impl ProjectPanel {
 
                                         this.child(git_indicator)
                                     })
+                                    .when_some(extra_indicator, |this, el| this.child(el))
                                     .when_some(symlink_element, |this, el| this.child(el))
                                     .into_any_element(),
                             )

@@ -2403,6 +2403,15 @@ pub fn load_default_keymap(cx: &mut App) {
         )
         .unwrap(),
     );
+    #[cfg(all(feature = "svn", windows, target_pointer_width = "64"))]
+    cx.bind_keys(
+        svn_ui::default_key_bindings()
+            .into_iter()
+            .map(|mut binding| {
+                binding.set_meta(KeybindSource::Default.meta());
+                binding
+            }),
+    );
 }
 
 /// Namespaces of actions that are part of an AI feature. When the user opts out

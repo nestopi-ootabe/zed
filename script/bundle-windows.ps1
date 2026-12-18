@@ -271,6 +271,7 @@ function DownloadConpty {
 }
 
 function CollectFiles {
+    & "$PSScriptRoot\install-svn-runtime.ps1" -Destination "$innoDir\svn" -Architecture $Architecture
     Move-Item -Path "$innoDir\cli.exe" -Destination "$innoDir\bin\zed.exe" -Force
     Move-Item -Path "$innoDir\zed.sh" -Destination "$innoDir\bin\zed" -Force
     Move-Item -Path "$innoDir\auto_update_helper.exe" -Destination "$innoDir\tools\auto_update_helper.exe" -Force

@@ -27,6 +27,7 @@
   - [Debugger](./debugger.md)
   - [REPL](./repl.md)
 - [Git](./git.md)
+- [Subversion (SVN)](./svn.md)
 - [Modelines](./modelines.md)
 
 # Collaboration

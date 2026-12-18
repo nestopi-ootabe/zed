@@ -2383,6 +2383,40 @@ impl MultiBuffer {
         self.diffs.get(&buffer_id).map(|state| state.diff.clone())
     }
 
+    pub fn remove_diff(&mut self, diff: &Entity<BufferDiff>, cx: &mut Context<Self>) {
+        let buffer_id = diff.read(cx).buffer_id;
+        if !self
+            .diffs
+            .get(&buffer_id)
+            .is_some_and(|state| state.diff == *diff && state.main_buffer.is_none())
+        {
+            return;
+        }
+        self.sync_mut(cx);
+        self.diffs.remove(&buffer_id);
+        let Some(buffer) = self.buffer(buffer_id) else {
+            return;
+        };
+        let snapshot = self.snapshot.get_mut();
+        remove_diff_state(&mut snapshot.diffs, buffer_id);
+        if let Some(path) = snapshot.path_for_buffer(buffer_id).cloned() {
+            let changes = snapshot.excerpt_edits_for_diff_change(&path, 0..buffer.read(cx).len());
+            let edits = Self::sync_diff_transforms(
+                snapshot,
+                changes,
+                DiffChangeKind::DiffUpdated { base_changed: true },
+            );
+            if !edits.is_empty() {
+                self.subscriptions.publish(edits);
+            }
+            cx.emit(Event::Edited {
+                edited_buffer: None,
+                source: BufferEditSource::User,
+            });
+            cx.emit(Event::BufferDiffChanged);
+        }
+    }
+
     pub fn expand_diff_hunks(&mut self, ranges: Vec<Range<Anchor>>, cx: &mut Context<Self>) {
         self.expand_or_collapse_diff_hunks(ranges, true, cx);
     }

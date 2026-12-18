@@ -11,6 +11,8 @@ default-run = "zed"
 workspace = true
 
 [features]
+default = ["svn"]
+svn = ["dep:svn_ui"]
 tracy = ["ztracing/tracy"]
 # LEAK_BACKTRACE=1 cargo run --features zed/track-project-leak --profile release-fast
 track-project-leak = ["gpui/leak-detection"]
@@ -234,6 +236,7 @@ ztracing.workspace = true
 nix = { workspace = true, features = ["user"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+svn_ui = { workspace = true, optional = true }
 etw_tracing.workspace = true
 windows = { workspace = true, features = ["Win32_System_Console", "Win32_System_Pipes"] }
 

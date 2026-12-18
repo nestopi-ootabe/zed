@@ -1,0 +1,22 @@
+[package]
+name = "svn_native"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/svn_native.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde = { workspace = true, features = ["derive"] }
+libloading = "0.8.9"
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+url.workspace = true

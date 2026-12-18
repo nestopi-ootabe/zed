@@ -667,6 +667,10 @@ pub(crate) fn run_platform_tests_no_filter(platform: Platform) -> NamedJob {
 }
 
 fn run_platform_tests_impl(platform: Platform, filter_packages: bool, harden: bool) -> NamedJob {
+    fn install_svn_runtime() -> Step<Run> {
+        named::pwsh("./script/install-svn-runtime.ps1")
+    }
+
     let runner = match platform {
         Platform::Windows => runners::WINDOWS_DEFAULT,
         Platform::Linux => runners::LINUX_DEFAULT,
@@ -718,6 +722,7 @@ fn run_platform_tests_impl(platform: Platform, filter_packages: bool, harden: bo
                 |job| job.add_step(steps::download_wasi_sdk()),
             )
             .add_step(steps::setup_sccache(platform))
+            .when(platform == Platform::Windows, |job| job.add_step(install_svn_runtime()))
             .when(filter_packages, |job| {
                 job.add_step(
                     steps::cargo_nextest(platform).with_changed_packages_filter("orchestrate"),

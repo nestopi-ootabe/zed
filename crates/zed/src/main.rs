@@ -210,6 +210,17 @@ fn fail_to_open_window(e: anyhow::Error, _cx: &mut App) {
 static STARTUP_TIME: OnceLock<Instant> = OnceLock::new();
 
 fn main() {
+    #[cfg(all(feature = "svn", windows, target_pointer_width = "64"))]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--svn-worker")
+    {
+        if let Err(error) = svn_ui::run_worker() {
+            eprintln!("SVN worker failed. {error:#}");
+            process::exit(1);
+        }
+        return;
+    }
     STARTUP_TIME.get_or_init(|| Instant::now());
 
     // If this process was re-executed as a Linux sandbox helper, run that mode
@@ -763,6 +774,8 @@ fn main() {
         notifications::init(app_state.client.clone(), app_state.user_store.clone(), cx);
         collab_ui::init(&app_state, cx);
         git_ui::init(cx);
+        #[cfg(all(feature = "svn", windows, target_pointer_width = "64"))]
+        svn_ui::init(cx);
         feedback::init(cx);
         markdown_preview::init(cx);
         tabular_data_preview::init(cx);

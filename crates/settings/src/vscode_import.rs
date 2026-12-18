@@ -203,6 +203,7 @@ impl VsCodeSettings {
             call_hierarchy: None,
             file_finder: None,
             git: self.git_settings_content(),
+            svn: None,
             git_panel: self.git_panel_settings_content(),
             git_graph: None,
             global_lsp_settings: skip_default(GlobalLspSettingsContent {

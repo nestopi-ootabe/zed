@@ -40,6 +40,7 @@ pub(crate) const JOBS: &[Job] = &[
     Job::MoveIfExists(r"x64\OpenConsole.exe", r"old\x64\OpenConsole.exe"),
     Job::MoveIfExists(r"arm64\OpenConsole.exe", r"old\arm64\OpenConsole.exe"),
     Job::Move("conpty.dll", r"old\conpty.dll"),
+    Job::MoveIfExists("svn", r"old\svn"),
     Job::Move(r"install\Zed.exe", "Zed.exe"),
     Job::Move(r"install\bin\Zed.exe", r"bin\Zed.exe"),
     Job::Move(r"install\bin\zed", r"bin\zed"),
@@ -47,6 +48,7 @@ pub(crate) const JOBS: &[Job] = &[
     Job::CreateDirIfStaged("arm64"),
     Job::MoveIfExists(r"install\x64\OpenConsole.exe", r"x64\OpenConsole.exe"),
     Job::MoveIfExists(r"install\arm64\OpenConsole.exe", r"arm64\OpenConsole.exe"),
+    Job::MoveIfExists(r"install\svn", "svn"),
     Job::Move(r"install\conpty.dll", "conpty.dll"),
 ];
 
@@ -103,7 +105,40 @@ impl Job {
     }
 }
 
+const SVN_RUNTIME: &[&str] = &[
+    "libapr-1.dll",
+    "libaprutil-1.dll",
+    "libsvn_client-1.dll",
+    "libsvn_delta-1.dll",
+    "libsvn_diff-1.dll",
+    "libsvn_fs-1.dll",
+    "libsvn_fs_fs-1.dll",
+    "libsvn_fs_util-1.dll",
+    "libsvn_fs_x-1.dll",
+    "libsvn_ra-1.dll",
+    "libsvn_ra_local-1.dll",
+    "libsvn_ra_serf-1.dll",
+    "libsvn_ra_svn-1.dll",
+    "libsvn_repos-1.dll",
+    "libsvn_subr-1.dll",
+    "libsvn_wc-1.dll",
+    "vcruntime140.dll",
+];
+
 fn replace_files(app_dir: &Path, mut on_progress: impl FnMut()) -> Result<()> {
+    let staged = app_dir.join("install/svn");
+    if staged.try_exists()? || app_dir.join("svn").try_exists()? {
+        for name in SVN_RUNTIME {
+            let library = staged.join("bin").join(name);
+            anyhow::ensure!(
+                library
+                    .metadata()
+                    .is_ok_and(|file| file.is_file() && file.len() > 0),
+                "Incomplete SVN update. Check {}.",
+                library.display()
+            );
+        }
+    }
     let mut applied = Vec::new();
     for job in JOBS {
         log::info!("Applying {job:?}");
@@ -262,7 +297,7 @@ pub(crate) fn perform_update(
 mod test {
     use std::{ffi::OsString, fs, path::Path};
 
-    use super::{JOBS, replace_files, zed_launch_command};
+    use super::{JOBS, SVN_RUNTIME, replace_files, zed_launch_command};
 
     #[test]
     fn test_zed_launch_command_preserves_arguments() {
@@ -300,6 +335,39 @@ mod test {
         Ok(())
     }
 
+    fn write_svn(directory: &Path, version: &str) -> anyhow::Result<()> {
+        let bin = directory.join("svn/bin");
+        fs::create_dir_all(&bin)?;
+        for name in SVN_RUNTIME {
+            fs::write(bin.join(name), version)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_missing_or_incomplete_svn_before_replacing_files() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let app = directory.path();
+        let staged = app.join("install");
+        write_installation(app, "old", &["x64"])?;
+        write_svn(app, "old")?;
+        write_installation(&staged, "new", &["x64"])?;
+        assert!(replace_files(app, || {}).is_err());
+        for missing in ["libsvn_wc-1.dll", "libsvn_repos-1.dll", "vcruntime140.dll"] {
+            write_svn(&staged, "new")?;
+            fs::remove_file(staged.join("svn/bin").join(missing))?;
+            assert!(replace_files(app, || {}).is_err());
+            assert_eq!(
+                fs::read_to_string(app.join("svn/bin").join(missing))?,
+                "old"
+            );
+        }
+        assert_eq!(fs::read_to_string(app.join("Zed.exe"))?, "old");
+        assert_eq!(fs::read_to_string(staged.join("Zed.exe"))?, "new");
+        assert!(!app.join("old").try_exists()?);
+        Ok(())
+    }
+
     #[test]
     fn applies_staged_files_and_cleans_up() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
@@ -307,11 +375,16 @@ mod test {
         write_installation(app, "old", &["arm64"])?;
         fs::write(app.join("OpenConsole.exe"), "legacy")?;
         write_installation(&app.join("install"), "new", &["x64", "arm64"])?;
+        write_svn(&app.join("install"), "new")?;
         fs::create_dir(app.join("updates"))?;
 
         let mut progress = 0;
         replace_files(app, || progress += 1)?;
         assert_eq!(progress, JOBS.len());
+        assert_eq!(
+            fs::read_to_string(app.join("svn/bin/libsvn_client-1.dll"))?,
+            "new"
+        );
         assert!(!app.join("OpenConsole.exe").try_exists()?);
         for file in REQUIRED
             .into_iter()
@@ -347,6 +420,9 @@ mod test {
         fs::write(app.join("OpenConsole.exe"), "legacy")?;
         write_installation(&staged, "new", &["arm64"])?;
         fs::write(app.join("x64/keep"), "untouched")?;
+        for (folder, version) in [(app, "old"), (&staged, "new")] {
+            write_svn(folder, version)?;
+        }
         fs::remove_file(staged.join("conpty.dll"))?;
 
         assert!(replace_files(app, || {}).is_err());
@@ -358,6 +434,14 @@ mod test {
             assert_eq!(fs::read_to_string(app.join(file))?, "old");
         }
         assert_eq!(fs::read_to_string(app.join("x64/keep"))?, "untouched");
+        assert_eq!(
+            fs::read_to_string(app.join("svn/bin/libsvn_client-1.dll"))?,
+            "old"
+        );
+        assert_eq!(
+            fs::read_to_string(staged.join("svn/bin/libsvn_client-1.dll"))?,
+            "new"
+        );
         for file in ["Zed.exe", "bin/Zed.exe", "bin/zed", "arm64/OpenConsole.exe"] {
             assert_eq!(fs::read_to_string(staged.join(file))?, "new");
         }
