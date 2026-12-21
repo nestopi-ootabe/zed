@@ -10,6 +10,85 @@ use std::{
     fs,
 };
 
+fn record_merge_change<P: Ord>(changes: &mut BTreeMap<P, State>, path: P, action: State) {
+    changes
+        .entry(path)
+        .and_modify(|previous| {
+            if *previous == State::Deleted && action == State::Added {
+                *previous = State::Replaced;
+            } else if !matches!(action, State::Modified | State::Conflicted) {
+                *previous = action;
+            }
+        })
+        .or_insert(action);
+}
+
+fn merge_report(root: &Path, revision: i32, actual: &[Entry], events: &[Notification]) -> Reply {
+    let mut affected = BTreeMap::new();
+    for event in events {
+        if let Some(action) = event.merge_change() {
+            record_merge_change(&mut affected, event.path.as_path(), action);
+        }
+    }
+    let paths = actual
+        .iter()
+        .filter(|entry| !entry.external && entry.versioned && entry.changed())
+        .filter(|entry| {
+            affected.contains_key(entry.path.as_path())
+                || (entry.state == State::Deleted
+                    && entry.path.ancestors().skip(1).any(|path| {
+                        matches!(affected.get(path), Some(State::Deleted | State::Replaced))
+                    }))
+        })
+        .map(|entry| entry.path.clone())
+        .collect::<BTreeSet<_>>();
+    let changed = paths.len();
+    let conflicts = actual
+        .iter()
+        .filter(|entry| entry.conflict.is_some() && paths.contains(&entry.path))
+        .map(|entry| &entry.path)
+        .chain(
+            events
+                .iter()
+                .filter(|event| event.conflict)
+                .map(|event| &event.path),
+        )
+        .collect::<BTreeSet<_>>();
+    let skipped = events
+        .iter()
+        .filter(|event| event.skipped())
+        .map(|event| &event.path)
+        .collect::<BTreeSet<_>>();
+    if changed == 0 && conflicts.is_empty() && skipped.is_empty() {
+        return Reply::Merged {
+            message: format!("Merge r{revision} · No changes"),
+            paths,
+        };
+    }
+    let conflict_label = if conflicts.len() == 1 {
+        "conflict"
+    } else {
+        "conflicts"
+    };
+    let mut message = format!(
+        "Merge r{revision} · {changed} changed · {} {conflict_label} · {} skipped",
+        conflicts.len(),
+        skipped.len()
+    );
+    for (label, paths) in [("Conflict", conflicts), ("Skipped", skipped)] {
+        for path in paths {
+            let relative = path.strip_prefix(root).unwrap_or(path);
+            let name = if relative.as_os_str().is_empty() {
+                ".".to_owned()
+            } else {
+                relative.display().to_string()
+            };
+            message.push_str(&format!("\n{label} · {name}"));
+        }
+    }
+    Reply::Merged { message, paths }
+}
+
 pub fn join_url(base: &str, relative: &str) -> Result<String> {
     let mut url = url(base)?;
     if !relative.trim_start_matches('/').is_empty() {
@@ -50,7 +129,7 @@ fn verify_updated_tree(
     entries: &[Entry],
 ) -> Result<()> {
     for entry in entries {
-        if !entry.versioned && !entry.conflicted && !entry.external {
+        if !entry.versioned && entry.conflict.is_none() && !entry.external {
             continue;
         }
         ensure!(
@@ -129,7 +208,7 @@ impl WorkingCopy<'_> {
                     diff.note = "Only properties changed".into();
                 }
                 diff.editable = !entry.directory
-                    && !entry.conflicted
+                    && entry.conflict.is_none()
                     && entry.partner().is_none()
                     && entry.state == State::Modified;
             }
@@ -228,10 +307,11 @@ impl WorkingCopy<'_> {
         Ok(diff)
     }
 
-    fn merge_state(&mut self) -> Result<(Vec<u8>, Vec<PathBuf>)> {
+    fn merge_state(&mut self, reviewing: bool) -> Result<(Vec<u8>, Vec<PathBuf>)> {
         let mut entries = self
             .client
             .status(&self.root, Depth::Infinity, true, false, true)?;
+        self.client.check_notifications()?;
         let mut obstructions = Vec::new();
         entries.sort_by(|left, right| left.path.cmp(&right.path));
         for entry in &mut entries {
@@ -243,7 +323,12 @@ impl WorkingCopy<'_> {
                         && !entry.changed()
                         && !entry.sparse
                         && entry.revision == self.info.revision,
-                    "Update and commit or stash outstanding versioned changes before merging"
+                    "{}",
+                    if reviewing {
+                        "Working copy changed. Update or stash outstanding changes, then preview the merge again."
+                    } else {
+                        "Update and commit or stash outstanding versioned changes before merging"
+                    }
                 );
             }
             stamp(entry)?;
@@ -256,7 +341,7 @@ impl WorkingCopy<'_> {
 
     pub fn preview_merge(&mut self, source: &str) -> Result<MergePlan> {
         crate::operations::check_repository(&self.info.repository_root, source)?;
-        let (fingerprint, obstructions) = self.merge_state()?;
+        let (fingerprint, obstructions) = self.merge_state(false)?;
         let info = self.client.info(source, Revision::Head)?;
         ensure!(
             info.repository_uuid == self.info.repository_uuid
@@ -267,42 +352,43 @@ impl WorkingCopy<'_> {
         let preview = self
             .client
             .merge(&info.url, info.revision, &self.root, true)?;
-        let mut changes = BTreeSet::new();
+        let mut changes = BTreeMap::new();
         let mut conflicts = BTreeSet::new();
         for event in preview {
-            if !event.path.is_absolute() {
+            let Some(action) = event.merge_change() else {
                 continue;
+            };
+            let path = self.target(&event.path)?;
+            ensure!(
+                !obstructions
+                    .iter()
+                    .any(|existing| path.starts_with(existing)
+                        || (matches!(action, State::Deleted | State::Replaced)
+                            && existing.starts_with(&path))),
+                "Merge would affect unversioned or external content at {}",
+                path.display()
+            );
+            if event.conflict {
+                conflicts.insert(path.clone());
             }
-            if matches!(event.action, 8 | 9 | 10 | 31 | 39 | 49 | 52) || event.conflict {
-                let path = self.target(&event.path)?;
-                ensure!(
-                    !obstructions
-                        .iter()
-                        .any(|existing| path.starts_with(existing)
-                            || (matches!(event.action, 8 | 31) && existing.starts_with(&path))),
-                    "Merge would affect unversioned or external content at {}",
-                    path.display()
-                );
-                if event.conflict {
-                    conflicts.insert(path.clone());
-                }
-                changes.insert(path);
-            }
+            record_merge_change(&mut changes, path, action);
         }
         ensure!(
-            fingerprint == self.merge_state()?.0,
-            "Working copy changed during merge preview"
+            fingerprint == self.merge_state(true)?.0,
+            "Working copy changed during merge preview. Preview the merge again."
         );
         Ok(MergePlan {
             source: info.url,
             revision: info.revision,
+            destination: self.info.url.clone(),
+            destination_revision: self.info.revision,
             fingerprint,
-            changes: changes.into_iter().collect(),
-            conflicts: conflicts.into_iter().collect(),
+            changes,
+            conflicts,
         })
     }
 
-    pub fn merge(&mut self, plan: MergePlan) -> Result<String> {
+    pub fn merge(&mut self, plan: MergePlan) -> Result<Reply> {
         crate::operations::check_repository(&self.info.repository_root, &plan.source)?;
         let info = self
             .client
@@ -314,80 +400,107 @@ impl WorkingCopy<'_> {
             "Invalid merge source"
         );
         ensure!(
-            plan.fingerprint == self.merge_state()?.0,
+            plan.destination == self.info.url
+                && plan.destination_revision == self.info.revision
+                && plan.fingerprint == self.merge_state(true)?.0,
             "Working copy changed. Preview the merge again."
         );
-        for path in &plan.changes {
+        for path in plan.changes.keys() {
+            let path = self.target(path)?;
             if path.is_file() {
-                self.verify_clean_file(path)?;
+                self.verify_clean_file(&path)?;
             }
         }
-        let result = self
+        let events = self
             .client
             .merge(&info.url, plan.revision, &self.root, false)?;
-        let conflicts = result.iter().filter(|event| event.conflict).count();
-        Ok(format!(
-            "Merged r{} locally. {conflicts} conflict(s). Review before committing.",
-            plan.revision
-        ))
+        let actual = self
+            .status(StatusOptions {
+                include_unversioned_children: false,
+                ..Default::default()
+            })
+            .context("Merge finished. Could not check local changes.")?
+            .entries;
+        Ok(merge_report(&self.root, plan.revision, &actual, &events))
     }
 
-    pub fn update_to(&mut self, revision: Revision, include_externals: bool) -> Result<String> {
+    pub fn check_update(&mut self, number: i32) -> Result<(Vec<Entry>, BTreeMap<String, bool>)> {
+        ensure!(number >= 0, "Choose a non-negative revision");
+        let mut remote = BTreeMap::new();
+        for (name, directory) in self.client.list(&self.info.url, Revision::Number(number))? {
+            let path = self.target(Path::new(&name))?;
+            ensure!(
+                remote.insert(path_key(&path), directory).is_none(),
+                "Ambiguous repository path on Windows at {}",
+                path.display()
+            );
+        }
+        let all = self
+            .client
+            .status(&self.root, Depth::Infinity, true, false, true)?;
+        ensure!(
+            all.iter().all(|entry| entry.conflict.is_none()
+                && !entry.switched
+                && !entry.external
+                && !entry.sparse
+                && !matches!(entry.state, State::Incomplete | State::Obstructed)),
+            "Resolve conflicts and use a complete, unswitched working copy"
+        );
+        for entry in &all {
+            if !entry.versioned {
+                ensure!(
+                    !remote.contains_key(&path_key(&entry.path))
+                        && !entry
+                            .path
+                            .ancestors()
+                            .skip(1)
+                            .take_while(|parent| parent.starts_with(&self.root))
+                            .any(|parent| remote.get(&path_key(parent)) == Some(&false)),
+                    "Unversioned obstruction at {}",
+                    entry.path.display()
+                );
+            } else if !entry.directory && !entry.changed() {
+                self.verify_clean_file(&entry.path)?;
+            }
+        }
+        let entries = self
+            .status(StatusOptions {
+                include_unversioned_children: false,
+                ..Default::default()
+            })?
+            .entries
+            .into_iter()
+            .filter(|entry| entry.versioned && entry.changed() && !entry.external)
+            .collect::<Vec<_>>();
+        Ok((entries, remote))
+    }
+
+    pub fn update_to(
+        &mut self,
+        revision: Revision,
+        include_externals: bool,
+        approved: Option<[u8; 32]>,
+    ) -> Result<String> {
         let mut backup = String::new();
         let mut remote = BTreeMap::new();
         if let Revision::Number(number) = revision {
             ensure!(
-                number >= 0 && !include_externals,
-                "Use a local working copy without externals"
+                !include_externals,
+                "Choose HEAD or clear Include externals."
             );
-            for (name, directory) in self.client.list(&self.info.url, revision)? {
-                let path = self.target(Path::new(&name))?;
-                ensure!(
-                    remote.insert(path_key(&path), directory).is_none(),
-                    "Ambiguous repository path on Windows at {}",
-                    path.display()
-                );
-            }
-            let all = self
-                .client
-                .status(&self.root, Depth::Infinity, true, false, true)?;
+            let (entries, expected) = self.check_update(number)?;
             ensure!(
-                all.iter().all(|entry| !entry.conflicted
-                    && !entry.switched
-                    && !entry.external
-                    && !entry.sparse
-                    && !matches!(entry.state, State::Incomplete | State::Obstructed)),
-                "Resolve conflicts and use a complete, unswitched working copy"
+                approved == Some(self.update_fingerprint(&entries, number)?),
+                "Working copy changed. Review the update to r{number} again."
             );
-            for entry in &all {
-                if !entry.versioned {
-                    ensure!(
-                        !remote.contains_key(&path_key(&entry.path))
-                            && !entry
-                                .path
-                                .ancestors()
-                                .skip(1)
-                                .take_while(|parent| parent.starts_with(&self.root))
-                                .any(|parent| remote.get(&path_key(parent)) == Some(&false)),
-                        "Unversioned obstruction at {}",
-                        entry.path.display()
-                    );
-                } else if !entry.directory && !entry.changed() {
-                    self.verify_clean_file(&entry.path)?;
-                }
-            }
-            let entries = self
-                .status(StatusOptions {
-                    include_unversioned_children: false,
-                    ..Default::default()
-                })?
-                .entries
-                .into_iter()
-                .filter(|entry| entry.versioned && entry.changed() && !entry.external)
-                .collect::<Vec<_>>();
+            remote = expected;
             if !entries.is_empty() {
-                let summary =
-                    self.create_stash(&entries, format!("Before update to r{number}"), false)?;
+                let summary = self.create_stash(
+                    &entries,
+                    format!("Before update to r{number}"),
+                    false,
+                    crate::stash::StashPurpose::Automatic,
+                )?;
                 backup = format!(". Saved changes in {}", summary.id);
             }
         }
@@ -470,7 +583,7 @@ impl WorkingCopy<'_> {
             // that was deleted in a committed revision.
             if entry.path == path
                 && !entry.versioned
-                && !entry.conflicted
+                && entry.conflict.is_none()
                 && !entry.switched
                 && !entry.external
                 && matches!(
@@ -484,7 +597,7 @@ impl WorkingCopy<'_> {
             ensure!(
                 !entry.external
                     && !entry.switched
-                    && !entry.conflicted
+                    && entry.conflict.is_none()
                     && !entry.sparse
                     && entry.versioned
                     && matches!(entry.state, State::Normal | State::Modified),
@@ -520,7 +633,7 @@ impl WorkingCopy<'_> {
                         && !entry.copied
                         && !entry.switched
                         && !entry.external
-                        && !entry.conflicted
+                        && entry.conflict.is_none()
                         && !entry.sparse
                         && matches!(entry.state, State::Normal | State::Modified)
                 })
@@ -760,7 +873,7 @@ fn numbered_updates_require_the_complete_clean_tree() -> Result<()> {
             ..entry.clone()
         },
         Entry {
-            conflicted: true,
+            conflict: Some(ConflictKind::Unknown),
             ..entry.clone()
         },
         Entry {
@@ -794,5 +907,62 @@ fn numbered_updates_require_the_complete_clean_tree() -> Result<()> {
         ])
         .is_err()
     );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn merge_report_matches_notifications_to_actual_edits() -> Result<()> {
+    let root = Path::new(r"C:\wc");
+    let event = |name: &str, action, conflict| Notification {
+        path: root.join(name),
+        action,
+        conflict,
+        changed: false,
+        error: None,
+    };
+    let change = |name: &str, state| Entry {
+        path: root.join(name),
+        versioned: true,
+        state,
+        conflict: (state == State::Conflicted).then_some(ConflictKind::Text),
+        ..Default::default()
+    };
+    let edits = [
+        change("folder", State::Replaced),
+        change("folder/old", State::Deleted),
+        change("conflict", State::Conflicted),
+        change("unrelated", State::Modified),
+    ];
+    let events = [
+        event("folder", 8, false),
+        event("folder", 9, false),
+        event("folder", 49, false),
+        event("conflict", 10, true),
+        event("conflict", 39, true),
+        event("skipped", 7, false),
+        event("skipped", 68, false),
+        event("unrelated", 10, false),
+        event("no-change", 49, false),
+    ];
+    let Reply::Merged { message, paths } = merge_report(root, 123, &edits, &events) else {
+        anyhow::bail!("Missing merge result")
+    };
+    assert_eq!(
+        paths,
+        BTreeSet::from([
+            root.join("folder"),
+            root.join("folder/old"),
+            root.join("conflict")
+        ])
+    );
+    assert_eq!(
+        message,
+        "Merge r123 · 3 changed · 1 conflict · 1 skipped\nConflict · conflict\nSkipped · skipped"
+    );
+    assert!(matches!(
+        merge_report(root, 124, &edits, &[event("unrelated", 10, false)]),
+        Reply::Merged { message, paths } if paths.is_empty() && message == "Merge r124 · No changes"
+    ));
     Ok(())
 }

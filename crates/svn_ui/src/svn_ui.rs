@@ -9,6 +9,7 @@ mod lock_review;
 mod panel;
 #[path = "settings.rs"]
 mod preferences;
+mod session;
 #[cfg(test)]
 mod tests;
 mod tree;
@@ -39,10 +40,10 @@ actions!(
         FocusFilter,
         /// Show changes in the SVN panel.
         ShowChanges,
-        /// Browse the working copy in the SVN panel.
-        ShowFiles,
         /// Look for a working copy around the current file or project.
         DetectWorkingCopy,
+        /// Forget remembered SVN working copies and parent access for this workspace.
+        ForgetWorkingCopies,
         /// Check out a repository to a new or empty local folder.
         Checkout,
         /// Edit the current user's global-ignores for all Subversion working copies.
@@ -96,10 +97,9 @@ pub fn default_key_bindings() -> Vec<gpui::KeyBinding> {
         let context = Some(context);
         bindings.extend([
             KeyBinding::new("ctrl-1", ShowChanges, context),
-            KeyBinding::new("ctrl-2", ShowFiles, context),
-            KeyBinding::new("ctrl-3", Log, context),
-            KeyBinding::new("ctrl-4", Stashes, context),
-            KeyBinding::new("ctrl-5", CheckLocks, context),
+            KeyBinding::new("ctrl-2", Log, context),
+            KeyBinding::new("ctrl-3", Stashes, context),
+            KeyBinding::new("ctrl-4", CheckLocks, context),
             KeyBinding::new("ctrl-f", FocusFilter, context),
             KeyBinding::new("ctrl-enter", Commit, context),
         ]);
@@ -201,7 +201,10 @@ fn execute(
         let registry = cx.global_mut::<Registry>();
         registry.test_requests.push(request.clone());
         if registry.test_lock_failure
-            && matches!(request.operation, svn::Operation::LockTargets { .. })
+            && matches!(
+                request.operation,
+                svn::Operation::LockTargets { .. } | svn::Operation::Inspect { remote: true, .. }
+            )
         {
             return gpui::Task::ready(Err(anyhow::anyhow!("Lock check failed")));
         }
@@ -287,6 +290,8 @@ struct Discovery {
     explicit: RefCell<Vec<(project::WorktreeId, PathBuf)>>,
     previous: RefCell<Vec<Folder>>,
     approved_parents: RefCell<std::collections::BTreeSet<String>>,
+    session: RefCell<Option<Rc<session::Session>>>,
+    forget: Cell<bool>,
     trust_all: Cell<bool>,
 }
 
@@ -424,6 +429,8 @@ fn discover_workspace(
         discovery.has_candidates.set(false);
         discovery.approved_parents.borrow_mut().clear();
         discovery.explicit.borrow_mut().clear();
+        discovery.session.take();
+        discovery.forget.set(false);
         remove_panel(workspace, window, cx);
         return;
     }
@@ -451,48 +458,104 @@ fn discover_workspace(
         }
         paths.clone()
     };
-    let task = cx.background_spawn(async move { detect(folders, explicit) });
+    let Some(file) = session::location(
+        &folders,
+        workspace.database_id().map(|id| format!("{id:?}")),
+    ) else {
+        return;
+    };
+    let existing = discovery
+        .session
+        .borrow()
+        .clone()
+        .filter(|state| state.file == file);
+    if existing.is_none() {
+        discovery.approved_parents.borrow_mut().clear();
+    }
+    let load = existing.is_none();
+    let cached = existing.as_ref().map(|state| state.saved.borrow().clone());
+    let forget = discovery.forget.get();
+    let task = cx.background_spawn(async move {
+        let (saved, error) = match cached.map_or_else(|| session::read(&file), Ok) {
+            Ok(state) => (state, None),
+            Err(error) => (session::Saved::default(), Some(error)),
+        };
+        let mut paths = explicit;
+        if !forget {
+            paths.extend(saved.candidates(&folders));
+        }
+        paths.sort();
+        paths.dedup();
+        let roots = detect(folders, paths);
+        let identities = roots
+            .iter()
+            .filter_map(|root| session::identity(root).map(|key| (root.path.clone(), key)))
+            .collect::<HashMap<_, _>>();
+        (roots, identities, file, saved, error)
+    });
     let discovery = discovery.clone();
     cx.spawn_in(window, async move |workspace, cx| {
-        let mut roots = task.await;
+        let (mut roots, identities, file, saved, read_error) = task.await;
         if discovery.generation.get() != current {
             return;
         }
+        let state = existing.unwrap_or_else(|| Rc::new(session::Session::new(file, saved, workspace.clone())));
+        discovery.session.replace(Some(state.clone()));
         discovery.has_candidates.set(!roots.is_empty());
         workspace
             .update_in(cx, |workspace, window, cx| {
+                if let Some(error) = read_error {
+                    workspace.show_error(format!("Could not load SVN workspace preferences: {error:#}"), cx);
+                }
+                if discovery.forget.replace(false) {
+                    state.change(cx, |saved| *saved = session::Saved::default());
+                }
+                let count = roots.len();
                 roots.retain(|root| root.trusted(workspace.project(), cx));
-                discovery.approved_parents.borrow_mut().retain(|key| roots.iter().any(|root| &svn::path_key(&root.path) == key));
+                if roots.len() == count && !roots.is_empty() {
+                    state.change(cx, |saved| saved.update_roots(&roots, &identities));
+                }
+                discovery.approved_parents.borrow_mut().retain(|key| identities.values().any(|id| &id.approval == key));
                 let mut parents = Vec::new();
                 roots.retain(|root| {
-                    if root.needs_parent_approval(cx) && !discovery.approved_parents.borrow().contains(&svn::path_key(&root.path)) {
-                        parents.push(root.path.clone());
-                        false
-                    } else {
-                        true
+                    if !root.needs_parent_approval(cx) {
+                        return true;
                     }
+                    let Some(identity) = identities.get(&root.path) else { return false };
+                    let key = &identity.approval;
+                    if discovery.approved_parents.borrow().contains(key)
+                        || state.saved.borrow().approved(&root.path, key) {
+                        return true;
+                    }
+                    parents.push((root.path.clone(), key.clone()));
+                    false
                 });
-                let prompt = manual && !parents.is_empty() && displayed(workspace, cx);
+                let pending = !parents.is_empty();
+                let prompt = manual && pending && displayed(workspace, cx);
                 if prompt {
-                    let paths = parents.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join("\n");
+                    let paths = parents.iter().map(|(path, _)| path.display().to_string()).collect::<Vec<_>>().join("\n");
                     let answer = window.prompt(
                         gpui::PromptLevel::Warning,
                         "Enable SVN for the parent working copies?",
-                        Some(&format!("SVN status and operations cover these folders, including files outside your project. Only continue if you trust their contents.\n\n{paths}")),
-                        &["Enable for This Workspace", "Cancel"],
+                        Some(&format!("SVN status and operations cover these folders, including files outside your project. Only continue if you trust their contents. Remembering grants access when you reopen this workspace.\n\n{paths}")),
+                        &["Enable for This Workspace", "Remember for This Workspace", "Cancel"],
                         cx,
                     );
                     let discovery = discovery.clone();
+                    let state = state.clone();
                     cx.spawn_in(window, async move |workspace, cx| {
-                        if matches!(answer.await, Ok(0)) && discovery.generation.get() == current {
-                            discovery.approved_parents.borrow_mut().extend(parents.iter().map(|path| svn::path_key(path)));
+                        if let Ok(choice @ (0 | 1)) = answer.await && discovery.generation.get() == current {
                             workspace.update_in(cx, |workspace, window, cx| {
+                                if choice == 1 {
+                                    state.change(cx, |saved| saved.remember(&parents));
+                                }
+                                discovery.approved_parents.borrow_mut().extend(parents.iter().map(|(_, key)| key.clone()));
                                 discover_workspace(workspace, true, &discovery, window, cx);
                             }).log_err();
                         }
                     }).detach();
                 }
-                if roots.is_empty() {
+                if roots.is_empty() && !pending {
                     remove_panel(workspace, window, cx);
                     if manual && !prompt && displayed(workspace, cx) {
                         drop(window.prompt(
@@ -510,6 +573,7 @@ fn discover_workspace(
                     return;
                 }
                 let visible = displayed(workspace, cx);
+                let initial = load || workspace.panel::<SvnPanel>(cx).is_none();
                 let panel = workspace.panel::<SvnPanel>(cx).unwrap_or_else(|| {
                     let weak = cx.weak_entity();
                     let project = workspace.project().clone();
@@ -524,7 +588,9 @@ fn discover_workspace(
                 let path = active_path(workspace, cx);
                 let explorer = workspace.panel::<project_panel::ProjectPanel>(cx);
                 panel.update(cx, |panel, cx| {
-                    panel.set_roots(roots, path, visible, window, cx);
+                    panel.session = Some(state);
+                    panel.pending_parent = pending;
+                    panel.set_roots(roots, path, visible, initial, window, cx);
                     panel.connect_project_panel(explorer, cx);
                 });
                 if manual && !prompt && visible {
@@ -556,7 +622,20 @@ fn observe_workspace(
             None
         }
     });
+    workspace
+        .dock_at_position(SvnSettings::get_global(cx).dock)
+        .update(cx, |dock, _| dock.expect_late_panel::<SvnPanel>());
     let discovery = Rc::new(Discovery::default());
+    workspace.register_action({
+        let discovery = discovery.clone();
+        move |workspace, _: &ForgetWorkingCopies, window, cx| {
+            discovery.forget.set(true);
+            discovery.approved_parents.borrow_mut().clear();
+            discovery.explicit.borrow_mut().clear();
+            remove_panel(workspace, window, cx);
+            discover_workspace(workspace, false, &discovery, window, cx);
+        }
+    });
     workspace.register_action({
         let discovery = discovery.clone();
         move |workspace, _: &DetectWorkingCopy, window, cx| {
@@ -627,6 +706,10 @@ fn observe_workspace(
                 | TrustedWorktreesEvent::Restricted(target, _)) = event;
                 if target == &store && discovery.has_candidates.get() {
                     if matches!(event, TrustedWorktreesEvent::Restricted(..)) {
+                        discovery.approved_parents.borrow_mut().clear();
+                        if let Some(state) = discovery.session.borrow().as_ref() {
+                            state.change(cx, session::Saved::revoke);
+                        }
                         remove_panel(workspace, window, cx);
                     }
                     discover_workspace(workspace, false, &discovery, window, cx);

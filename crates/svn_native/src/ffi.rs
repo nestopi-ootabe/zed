@@ -343,6 +343,8 @@ exports!(Svn,
     svn_client_lock(Pointer, Text, i32, Client, Pointer) -> Error;
     svn_client_unlock(Pointer, i32, Client, Pointer) -> Error;
     svn_client_revert4(Pointer, i32, Pointer, i32, i32, i32, Client, Pointer) -> Error;
+    svn_client_conflict_get(*mut Pointer, Text, Client, Pointer, Pointer) -> Error;
+    svn_client_conflict_get_conflicted(*mut i32, *mut *const Array, *mut i32, Pointer, Pointer, Pointer) -> Error;
     svn_client_resolve(Text, i32, i32, Client, Pointer) -> Error;
     svn_client_cleanup2(Text, i32, i32, i32, i32, i32, Client, Pointer) -> Error;
     svn_client_merge_peg5(Text, Pointer, RevisionPtr, Text, i32, i32, i32, i32, i32, i32, i32, Pointer, Client, Pointer) -> Error;

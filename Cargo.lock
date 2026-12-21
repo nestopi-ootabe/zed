@@ -18327,6 +18327,7 @@ dependencies = [
  "buffer_diff",
  "chrono",
  "collections",
+ "dirs",
  "editor",
  "file_icons",
  "fs",
@@ -18350,9 +18351,9 @@ dependencies = [
  "theme",
  "theme_settings",
  "ui",
+ "unicode-width 0.2.3",
  "util",
  "workspace",
- "zip",
 ]
 
 [[package]]

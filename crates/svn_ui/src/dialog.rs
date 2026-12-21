@@ -62,7 +62,9 @@ pub struct Form {
     confirm: &'static str,
     detail: String,
     fields: Vec<(&'static str, String, bool)>,
+    advanced_after: Option<usize>,
     flags: Vec<(String, bool)>,
+    moves: BTreeMap<usize, (String, String)>,
 }
 
 impl Form {
@@ -73,6 +75,8 @@ impl Form {
             detail: String::new(),
             fields: Vec::new(),
             flags: Vec::new(),
+            advanced_after: None,
+            moves: BTreeMap::new(),
         }
     }
     pub fn detail(mut self, detail: impl Into<String>) -> Self {
@@ -89,6 +93,22 @@ impl Form {
     }
     pub fn check(mut self, label: impl Into<String>, value: bool) -> Self {
         self.flags.push((label.into(), value));
+        self
+    }
+
+    pub fn move_choice(mut self, label: &str, pair: &svn::RenamePair) -> Self {
+        self.moves.insert(
+            self.flags.len(),
+            (
+                svn::path_key(&pair.source),
+                svn::path_key(&pair.destination),
+            ),
+        );
+        self.check(label, pair.recommended)
+    }
+
+    pub fn advanced(mut self) -> Self {
+        self.advanced_after = Some(self.flags.len());
         self
     }
     pub fn show(
@@ -171,6 +191,9 @@ impl Form {
                 detail: self.detail,
                 fields,
                 flags: self.flags,
+                moves: self.moves,
+                advanced_after: self.advanced_after,
+                expanded: false,
                 suggestion,
                 picker_error: None,
             }
@@ -612,6 +635,9 @@ pub(super) struct Dialog {
     detail: String,
     fields: Vec<(&'static str, Entity<Editor>)>,
     flags: Vec<(String, bool)>,
+    moves: BTreeMap<usize, (String, String)>,
+    advanced_after: Option<usize>,
+    expanded: bool,
     suggestion: Option<gpui::Subscription>,
     picker_error: Option<String>,
 }
@@ -628,6 +654,32 @@ impl Focusable for Dialog {
 }
 
 impl Dialog {
+    fn toggle_option(&mut self, index: usize) {
+        let Some((_, value)) = self.flags.get_mut(index) else {
+            return;
+        };
+        *value = !*value;
+        if *value && let Some((source, destination)) = self.moves.get(&index) {
+            for (&other, (from, to)) in &self.moves {
+                if other != index
+                    && (from == source || to == destination)
+                    && let Some((_, selected)) = self.flags.get_mut(other)
+                {
+                    *selected = false;
+                }
+            }
+        }
+    }
+
+    fn checkbox(&self, index: usize, label: &str, checked: bool, cx: &Context<Self>) -> Checkbox {
+        Checkbox::new(("svn-option", index), checked.into())
+            .label(label.to_owned())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_option(index);
+                cx.notify();
+            }))
+    }
+
     pub(super) fn editor(&self, label: &str) -> Option<Entity<Editor>> {
         self.fields
             .iter()
@@ -679,14 +731,18 @@ impl Dialog {
     }
 
     #[cfg(test)]
-    pub(super) fn accept_move(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some((label, flag)) = self.flags.first_mut() else {
-            return false;
-        };
-        if !label.starts_with("Record move ") {
+    pub(super) fn details(&self) -> &str {
+        &self.detail
+    }
+
+    #[cfg(test)]
+    pub(super) fn accept_move(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        if !self.moves.contains_key(&index) {
             return false;
         }
-        *flag = true;
+        if self.flags.get(index).is_some_and(|(_, checked)| !checked) {
+            self.toggle_option(index);
+        }
         self.submit(cx);
         true
     }
@@ -799,17 +855,34 @@ impl Render for Dialog {
                         self.flags
                             .iter()
                             .enumerate()
+                            .take(self.advanced_after.unwrap_or(self.flags.len()))
                             .map(|(index, (label, checked))| {
-                                Checkbox::new(("svn-option", index), (*checked).into())
-                                    .label(label.clone())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some((_, flag)) = this.flags.get_mut(index) {
-                                            *flag = !*flag;
-                                        }
-                                        cx.notify();
-                                    }))
+                                self.checkbox(index, label, *checked, cx)
                             }),
-                    ),
+                    )
+                    .when_some(self.advanced_after, |body, first| {
+                        body.child(
+                            h_flex().child(
+                                Button::new("advanced-options", "Advanced")
+                                    .start_icon(Icon::new(if self.expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    }))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.expanded = !this.expanded;
+                                        cx.notify();
+                                    })),
+                            ),
+                        )
+                        .when(self.expanded, |body| {
+                            body.children(self.flags.iter().enumerate().skip(first).map(
+                                |(index, (label, checked))| {
+                                    self.checkbox(index, label, *checked, cx)
+                                },
+                            ))
+                        })
+                    }),
             )
             .child(
                 h_flex()

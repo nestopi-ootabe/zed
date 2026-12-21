@@ -6941,6 +6941,29 @@ fn panels_page() -> SettingsPage {
         ]
     }
 
+    fn svn_panel_section() -> Vec<SettingsPageItem> {
+        if !cfg!(all(feature = "svn", windows, target_pointer_width = "64")) {
+            return Vec::new();
+        }
+        vec![
+            SettingsPageItem::SectionHeader("SVN Panel"),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "SVN Panel Dock",
+                description: "Where to dock the SVN panel.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("svn.dock"),
+                    pick: |content| content.svn.as_ref()?.dock.as_ref(),
+                    write: |content, value, _| {
+                        content.svn.get_or_insert_default().dock = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+        ]
+    }
+
     fn debugger_panel_section() -> [SettingsPageItem; 4] {
         [
             SettingsPageItem::SectionHeader("Debugger Panel"),
@@ -7215,6 +7238,7 @@ fn panels_page() -> SettingsPage {
             terminal_panel_section(),
             outline_panel_section(),
             git_panel_section(),
+            svn_panel_section(),
             debugger_panel_section(),
             collaboration_panel_section(),
             agent_panel_section(),
@@ -11871,6 +11895,37 @@ fn write_helix_mode_inner(settings: &mut SettingsContent, value: Option<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn svn_panel_dock_setting(cx: &mut gpui::TestAppContext) {
+        let page = panels_page();
+        let field = page.items.iter().find_map(|item| match item {
+            SettingsPageItem::SettingItem(item) if item.field.json_path() == Some("svn.dock") => {
+                item.field
+                    .as_any()
+                    .downcast_ref::<SettingField<settings::DockSide>>()
+            }
+            _ => None,
+        });
+        assert_eq!(
+            field.is_some(),
+            cfg!(all(feature = "svn", windows, target_pointer_width = "64"))
+        );
+        if let Some(field) = field {
+            cx.update(|cx| {
+                let mut content = SettingsContent::default();
+                for side in [
+                    Some(settings::DockSide::Right),
+                    Some(settings::DockSide::Left),
+                    None,
+                ] {
+                    (field.write)(&mut content, side, cx);
+                    assert_eq!((field.pick)(&content).copied(), side);
+                    assert_eq!(content.svn.as_ref().and_then(|svn| svn.dock), side);
+                }
+            });
+        }
+    }
 
     #[test]
     fn test_write_vim_helix_mode() {

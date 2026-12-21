@@ -12,7 +12,7 @@ workspace = true
 
 [features]
 default = ["svn"]
-svn = ["dep:svn_ui"]
+svn = ["dep:svn_ui", "settings_ui/svn"]
 tracy = ["ztracing/tracy"]
 # LEAK_BACKTRACE=1 cargo run --features zed/track-project-leak --profile release-fast
 track-project-leak = ["gpui/leak-detection"]

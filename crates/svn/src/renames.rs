@@ -4,17 +4,14 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    io::Read,
-};
+use std::{collections::BTreeMap, fs, io::Read};
 
 const PREVIEW_LIMIT: usize = 128 * 1024;
 const MAX_COMPARISONS: usize = 4096;
 const MAX_PREVIEWS: usize = 128;
 const MAX_PREVIEW_LINES: usize = 4096;
 const MIN_SIMILARITY: u8 = 65;
+const RECOMMENDATION_MARGIN: u8 = 10;
 
 struct Candidate<'a> {
     path: &'a Path,
@@ -30,6 +27,9 @@ impl Candidate<'_> {
             source_hash: self.digest,
             destination_hash: other.digest,
             similarity,
+            recommended: false,
+            source_properties: [0; 32],
+            destination_properties: [0; 32],
         }
     }
 
@@ -42,6 +42,39 @@ impl Candidate<'_> {
         let total: usize = self.lines.values().chain(other.lines.values()).sum();
         (200 * shared).checked_div(total).unwrap_or_default() as u8
     }
+}
+
+fn properties_hash(properties: &Properties) -> Result<[u8; 32]> {
+    let mut digest = Sha256::new();
+    bincode::serialize_into(&mut digest, properties)?;
+    Ok(digest.finalize().into())
+}
+
+struct MoveProperties {
+    source: Properties,
+    destination: Option<Properties>,
+    merged: Properties,
+}
+
+fn restore_properties(client: &mut Client<'_>, path: &Path, properties: &Properties) -> Result<()> {
+    let current = client.properties(text(path)?, Revision::Working)?;
+    if current != *properties {
+        stash::set_properties(client, path, &current, properties)?;
+        ensure!(
+            client.properties(text(path)?, Revision::Working)? == *properties,
+            "Could not preserve properties at {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn deleted(client: &mut Client<'_>, path: &Path) -> Result<bool> {
+    let entries = client.status(path, Depth::Empty, true, false, true)?;
+    client.check_notifications()?;
+    Ok(entries
+        .iter()
+        .any(|entry| entry.path == path && entry.state == State::Deleted))
 }
 
 pub(crate) fn invalidate_timestamp(entry: &mut Entry) -> Result<()> {
@@ -141,35 +174,60 @@ impl WorkingCopy<'_> {
         })
     }
 
+    pub(crate) fn verify_exact_moves(
+        &mut self,
+        selected: &[Entry],
+        pairs: &[RenamePair],
+    ) -> Result<()> {
+        let endpoints = pairs
+            .iter()
+            .flat_map(|pair| [&pair.source, &pair.destination])
+            .collect::<std::collections::BTreeSet<_>>();
+        let digests = pairs
+            .iter()
+            .map(|pair| pair.source_hash)
+            .collect::<std::collections::BTreeSet<_>>();
+        ensure!(
+            !pairs.is_empty()
+                && pairs.iter().all(|pair| pair.exact() && pair.recommended)
+                && digests.len() == pairs.len()
+                && endpoints.len() == 2 * pairs.len()
+                && selected.len() == endpoints.len()
+                && selected.iter().all(|entry| endpoints.contains(&entry.path)),
+            "Review the selected moves before scheduling them"
+        );
+        // Another client can create an equally good match after the first scan.
+        for entry in self.status(StatusOptions::default())?.entries {
+            ensure!(
+                entry.omitted_children.is_none(),
+                "Some files are hidden. Refresh and review the moves."
+            );
+            let source = entry.is_move_source();
+            if (!source && !entry.is_move_destination()) || endpoints.contains(&entry.path) {
+                continue;
+            }
+            self.client.check_cancelled()?;
+            let candidate = self.read_candidate(&entry.path, source, false)?;
+            ensure!(
+                !digests.contains(&candidate.digest),
+                "Another matching file was found. Refresh and review the moves."
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn rename_candidates(
         &mut self,
         selected: &[Entry],
         staging: bool,
     ) -> Result<Vec<RenamePair>> {
-        let eligible = |entry: &&Entry| {
-            !entry.directory
-                && entry.partner().is_none()
-                && !entry.copied
-                && !entry.conflicted
-                && !entry.switched
-                && !entry.external
-        };
         let sources = selected
             .iter()
-            .filter(eligible)
-            .filter(|entry| {
-                matches!(entry.state, State::Missing | State::Deleted)
-                    && entry.stamp.is_none()
-                    && (entry.state == State::Missing
-                        || entry.path.parent().is_some_and(Path::is_dir))
-            })
+            .filter(|entry| entry.is_move_source())
             .collect::<Vec<_>>();
         let targets = selected
             .iter()
-            .filter(eligible)
-            .filter(|entry| {
-                matches!(entry.state, State::Added | State::Unversioned) && entry.stamp.is_some()
-            })
+            .filter(|entry| entry.is_move_destination())
             .collect::<Vec<_>>();
         if sources.is_empty() || targets.is_empty() {
             return Ok(Vec::new());
@@ -190,17 +248,24 @@ impl WorkingCopy<'_> {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut by_hash = BTreeMap::<_, Vec<_>>::new();
-        let mut source_hashes = BTreeSet::new();
+        let mut source_counts = BTreeMap::<_, usize>::new();
         for target in &targets {
             by_hash.entry(target.digest).or_default().push(target);
         }
+        for source in &sources {
+            *source_counts.entry(source.digest).or_default() += 1;
+        }
         let mut result = Vec::new();
         for source in &sources {
-            source_hashes.insert(source.digest);
             if let Some(matches) = by_hash.get(&source.digest) {
-                // Duplicate generated files can otherwise create a quadratic number of checkboxes.
-                if matches.len() == 1 || result.len() + matches.len() <= MAX_COMPARISONS {
-                    result.extend(matches.iter().map(|target| source.pair(target, 100)));
+                // Count both sides before limiting duplicate suggestions.
+                let unique = matches.len() == 1 && source_counts.get(&source.digest) == Some(&1);
+                if unique || result.len() + matches.len() <= MAX_COMPARISONS {
+                    result.extend(matches.iter().map(|target| {
+                        let mut pair = source.pair(target, 100);
+                        pair.recommended = unique;
+                        pair
+                    }));
                 }
             }
         }
@@ -210,7 +275,7 @@ impl WorkingCopy<'_> {
             .collect::<Vec<_>>();
         let mut targets = targets
             .into_iter()
-            .filter(|target| !source_hashes.contains(&target.digest))
+            .filter(|target| !source_counts.contains_key(&target.digest))
             .collect::<Vec<_>>();
         let compare = sources.len().saturating_mul(targets.len()) <= MAX_COMPARISONS
             && sources.len() + targets.len() <= MAX_PREVIEWS;
@@ -260,8 +325,140 @@ impl WorkingCopy<'_> {
                 }
             }
         }
-        result.sort_by_key(|pair| std::cmp::Reverse(pair.similarity));
+        if !staging {
+            let mut scores = BTreeMap::<PathBuf, (u8, u8)>::new();
+            for pair in &result {
+                for path in [&pair.source, &pair.destination] {
+                    let (first, second) = scores.entry(path.clone()).or_default();
+                    if pair.similarity > *first {
+                        *second = *first;
+                        *first = pair.similarity;
+                    } else {
+                        *second = (*second).max(pair.similarity);
+                    }
+                }
+            }
+            for pair in result.iter_mut().filter(|pair| !pair.exact()) {
+                pair.recommended = [&pair.source, &pair.destination].into_iter().all(|path| {
+                    scores.get(path).is_some_and(|(first, second)| {
+                        pair.similarity == *first
+                            && first.saturating_sub(*second) >= RECOMMENDATION_MARGIN
+                    })
+                });
+            }
+        }
+        let states = selected
+            .iter()
+            .map(|entry| (entry.path.as_path(), entry.state))
+            .collect::<BTreeMap<_, _>>();
+        let mut hashes = BTreeMap::new();
+        for pair in &mut result {
+            for (path, hash) in [
+                (&pair.source, &mut pair.source_properties),
+                (&pair.destination, &mut pair.destination_properties),
+            ] {
+                if let Some(saved) = hashes.get(path) {
+                    *hash = *saved;
+                    continue;
+                }
+                let state = *states
+                    .get(path.as_path())
+                    .context("Missing rename candidate")?;
+                let properties = self.rename_properties(path, state)?;
+                *hash = properties_hash(&properties)?;
+                hashes.insert(path.clone(), *hash);
+            }
+        }
+        result.sort_by_key(|pair| {
+            std::cmp::Reverse((
+                pair.exact(),
+                pair.similarity > 0,
+                pair.same_name(),
+                pair.similarity,
+            ))
+        });
         Ok(result)
+    }
+
+    fn rename_properties(&mut self, path: &Path, state: State) -> Result<Properties> {
+        if state == State::Unversioned {
+            return Ok(Properties::new());
+        }
+        let revision = if state == State::Deleted {
+            Revision::Base
+        } else {
+            Revision::Working
+        };
+        self.client.properties(text(path)?, revision)
+    }
+
+    fn move_properties(&mut self, pair: &RenamePair, selected: &[Entry]) -> Result<MoveProperties> {
+        let state = |path: &Path| {
+            selected
+                .iter()
+                .find(|entry| entry.path == path)
+                .map(|entry| entry.state)
+                .context("Missing move endpoint")
+        };
+        let source = self.rename_properties(&pair.source, state(&pair.source)?)?;
+        let target_state = state(&pair.destination)?;
+        let destination = self.rename_properties(&pair.destination, target_state)?;
+        ensure!(
+            properties_hash(&source)? == pair.source_properties
+                && properties_hash(&destination)? == pair.destination_properties,
+            "Move properties changed. Review {} and {} again.",
+            pair.source.display(),
+            pair.destination.display()
+        );
+        let mut merged = source.clone();
+        if !destination.is_empty() {
+            let base = self
+                .client
+                .properties(text(&pair.source)?, Revision::Base)?;
+            for (name, value) in &destination {
+                ensure!(
+                    source.get(name) == base.get(name) || source.get(name) == Some(value),
+                    "Conflicting property {name} on {} and {}",
+                    pair.source.display(),
+                    pair.destination.display()
+                );
+                merged.insert(name.clone(), value.clone());
+            }
+        }
+        Ok(MoveProperties {
+            source,
+            destination: (target_state == State::Added).then_some(destination),
+            merged,
+        })
+    }
+
+    fn deleted_parents(&mut self, source: &Path) -> Result<Vec<PathBuf>> {
+        let mut deleted = Vec::new();
+        for parent in source.ancestors().skip(1) {
+            if parent == self.root || parent.is_dir() {
+                break;
+            }
+            let Some(entry) = self.local_entry(parent)? else {
+                break;
+            };
+            if entry.state != State::Deleted {
+                break;
+            }
+            ensure!(
+                entry.directory
+                    && entry.versioned
+                    && entry.partner().is_none()
+                    && !entry.copied
+                    && !entry.switched
+                    && !entry.external
+                    && entry.conflict.is_none(),
+                "Cannot safely restore the deleted parent {}",
+                parent.display()
+            );
+            crate::operations::verify_absent(parent)?;
+            deleted.push(parent.to_owned());
+        }
+        Ok(deleted)
     }
 
     pub(crate) fn validate_rename(&mut self, pair: &RenamePair, selected: &[Entry]) -> Result<()> {
@@ -276,10 +473,6 @@ impl WorkingCopy<'_> {
                     && eligible(entry)
                     && matches!(entry.state, State::Added | State::Unversioned))
                 && !pair.source.try_exists()?
-                && (pair.source.parent().is_some_and(Path::is_dir)
-                    || selected
-                        .iter()
-                        .any(|entry| entry.path == pair.source && entry.state == State::Missing))
                 && self.read_candidate(&pair.source, true, false)?.digest == pair.source_hash
                 && self.read_candidate(&pair.destination, false, false)?.digest
                     == pair.destination_hash,
@@ -287,6 +480,8 @@ impl WorkingCopy<'_> {
             pair.source.display(),
             pair.destination.display()
         );
+        self.move_properties(pair, selected)?;
+        self.deleted_parents(&pair.source)?;
         Ok(())
     }
 
@@ -298,21 +493,18 @@ impl WorkingCopy<'_> {
         self.client.check_cancelled()?;
         let source = &pair.source;
         let destination = &pair.destination;
-        let deleted = selected
+        let properties = self.move_properties(pair, selected)?;
+        let parents = self.deleted_parents(source)?;
+        let original = selected
             .iter()
-            .any(|entry| entry.path == *source && entry.state == State::Deleted);
+            .find(|entry| entry.path == *source)
+            .context("Missing move source")?;
+        let was_deleted = original.state == State::Deleted;
+        let changelist = original.changelist.clone();
         let target = selected
             .iter_mut()
             .find(|entry| entry.path == *destination)
             .context("Missing move target")?;
-        let properties = if target.state == State::Added {
-            Some(
-                self.client
-                    .properties(text(destination)?, Revision::Working)?,
-            )
-        } else {
-            None
-        };
         let old_stamp = target.stamp;
         stamp(target)?;
         ensure!(
@@ -329,43 +521,69 @@ impl WorkingCopy<'_> {
             let mut restored = false;
             let mut moved = false;
             let result = (|| -> Result<()> {
-                if properties.is_some() {
+                // A recursive revert would also cancel moves already recorded for siblings.
+                for parent in parents.iter().rev() {
+                    if deleted(client, parent)? {
+                        client.revert(std::slice::from_ref(parent), Depth::Empty, true)?;
+                    }
+                }
+                if properties.destination.is_some() {
                     client.revert(std::slice::from_ref(destination), Depth::Empty, true)?;
                     unscheduled = true;
                 }
-                if deleted {
+                if was_deleted && deleted(client, source)? {
                     client.revert(std::slice::from_ref(source), Depth::Empty, true)?;
                     restored = true;
                 }
                 client.rename(source, destination, true)?;
                 moved = true;
-                if let Some(properties) = &properties {
-                    for (key, value) in properties {
-                        client.set_property(destination, key, Some(value))?;
-                    }
+                restore_properties(client, destination, &properties.merged)?;
+                let list = if target.changelist.is_empty() {
+                    &changelist
+                } else {
+                    &target.changelist
+                };
+                if !list.is_empty() {
+                    client.changelist(std::slice::from_ref(destination), Some(list))?;
                 }
-                if !target.changelist.is_empty() {
-                    client
-                        .changelist(std::slice::from_ref(destination), Some(&target.changelist))?;
+                if let Some(parent) = parents.last() {
+                    crate::operations::verify_absent(parent)?;
+                    client.delete(std::slice::from_ref(parent), false, true)?;
                 }
                 Ok(())
             })();
             if let Err(error) = result {
                 let recover = (|| -> Result<()> {
                     if moved {
+                        for parent in parents.iter().rev() {
+                            if deleted(client, parent)? {
+                                client.revert(std::slice::from_ref(parent), Depth::Empty, true)?;
+                            }
+                        }
                         client.revert(
                             &[source.clone(), destination.clone()],
                             Depth::Empty,
                             true,
                         )?;
+                        if !was_deleted {
+                            restore_properties(client, source, &properties.source)?;
+                            if !changelist.is_empty() {
+                                client
+                                    .changelist(std::slice::from_ref(source), Some(&changelist))?;
+                            }
+                        }
                     }
-                    if restored {
+                    if let Some(parent) = parents.last() {
+                        if !deleted(client, parent)? {
+                            crate::operations::verify_absent(parent)?;
+                            client.delete(std::slice::from_ref(parent), false, true)?;
+                        }
+                    } else if restored {
                         client.delete(std::slice::from_ref(source), false, true)?;
                     }
-                    if unscheduled && let Some(properties) = properties {
+                    if unscheduled && let Some(original) = &properties.destination {
                         client.add(destination, Depth::Empty)?;
-                        let current = client.properties(text(destination)?, Revision::Working)?;
-                        stash::set_properties(client, destination, &current, &properties)?;
+                        restore_properties(client, destination, original)?;
                         if !target.changelist.is_empty() {
                             client.changelist(
                                 std::slice::from_ref(destination),

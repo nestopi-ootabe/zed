@@ -1,4 +1,4 @@
-use crate::DockPosition;
+use crate::DockSide;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings_macros::{MergeFrom, with_fallible_options};
@@ -16,14 +16,14 @@ pub struct SvnSettingsContent {
     pub gutter: Option<bool>,
     /// Include remote locks in automatic checks. Default is false.
     pub auto_check_locks: Option<bool>,
-    /// Check for incoming revisions automatically. Default is false.
+    /// Check for incoming revisions automatically. By default, only while the SVN panel is visible.
     pub auto_check_incoming: Option<bool>,
     /// Delay between remote checks while the project is active.
     pub remote_interval_seconds: Option<u32>,
     /// Display the panel button in the status bar.
     pub button: Option<bool>,
     /// The default location of the SVN panel.
-    pub dock: Option<DockPosition>,
+    pub dock: Option<DockSide>,
     /// The initial width of the SVN panel in pixels.
     pub default_width: Option<u32>,
     /// Limit the size of each side of a comparison in megabytes.
@@ -42,8 +42,6 @@ pub struct SvnSettingsContent {
     pub commit_exclusions: Option<Vec<String>>,
     /// What to do before editing a file marked svn:needs-lock.
     pub lock_on_edit: Option<SvnLockOnEdit>,
-    /// Absolute path to xlCompare.exe for spreadsheet comparisons.
-    pub xl_compare_path: Option<String>,
 }
 
 #[derive(

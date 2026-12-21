@@ -45,6 +45,27 @@ pub enum Depth {
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ConflictKind {
+    Text,
+    Property,
+    Tree,
+    Multiple,
+    Unknown,
+}
+
+impl ConflictKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Text => "Text",
+            Self::Property => "Property",
+            Self::Tree => "Tree",
+            Self::Multiple => "Multiple",
+            Self::Unknown => "Unknown",
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[repr(i32)]
 pub enum Resolution {
     Theirs = 2,
@@ -116,6 +137,12 @@ impl State {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OmittedChildren {
+    Limit(usize),
+    Unreadable(String),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub path: PathBuf,
@@ -124,7 +151,7 @@ pub struct Entry {
     pub state: State,
     pub text: State,
     pub properties: State,
-    pub conflicted: bool,
+    pub conflict: Option<ConflictKind>,
     pub switched: bool,
     pub external: bool,
     pub copied: bool,
@@ -139,18 +166,44 @@ pub struct Entry {
     pub local_lock: Option<Lock>,
     pub remote_lock: Option<Lock>,
     pub remote_checked: bool,
+    pub invalid_local_lock: bool,
     pub incoming: State,
     pub stamp: Option<(u64, u128)>,
-    pub omitted_children: Option<String>,
+    pub omitted_children: Option<OmittedChildren>,
     pub content_matches_base: Option<bool>,
 }
 
 impl Entry {
+    pub fn can_resolve_side(&self) -> bool {
+        !self.directory && self.conflict == Some(ConflictKind::Text)
+    }
+
+    fn can_pair_move(&self) -> bool {
+        !self.directory
+            && self.partner().is_none()
+            && !self.copied
+            && self.conflict.is_none()
+            && !self.switched
+            && !self.external
+    }
+
+    pub fn is_move_source(&self) -> bool {
+        self.can_pair_move()
+            && matches!(self.state, State::Missing | State::Deleted)
+            && self.stamp.is_none()
+    }
+
+    pub fn is_move_destination(&self) -> bool {
+        self.can_pair_move()
+            && matches!(self.state, State::Added | State::Unversioned)
+            && self.stamp.is_some()
+    }
+
     pub fn can_unstage(&self) -> bool {
         self.versioned
             && !self.external
             && !self.switched
-            && !self.conflicted
+            && self.conflict.is_none()
             && matches!(self.state, State::Added | State::Deleted | State::Replaced)
     }
 
@@ -162,13 +215,19 @@ impl Entry {
         self.state == State::Deleted
             && !self.directory
             && !self.copied
-            && !self.conflicted
+            && self.conflict.is_none()
             && self.moved_to.is_none()
             && self.stamp.is_some()
     }
 
+    pub fn invalidate_lock_check(&mut self) {
+        self.invalid_local_lock =
+            matches!(self.lock_state(), LockState::Broken | LockState::Stolen);
+        self.remote_checked = false;
+    }
+
     pub fn lock_state(&self) -> LockState {
-        if !self.remote_checked {
+        if !self.remote_checked && !self.invalid_local_lock {
             return LockState::Unknown;
         }
         match (&self.local_lock, &self.remote_lock) {
@@ -181,7 +240,7 @@ impl Entry {
     }
 
     pub fn changed(&self) -> bool {
-        self.state.changed() || self.properties.changed() || self.conflicted
+        self.state.changed() || self.properties.changed() || self.conflict.is_some()
     }
 
     pub fn partner(&self) -> Option<&PathBuf> {
@@ -231,8 +290,32 @@ pub struct Annotation {
 pub struct Notification {
     pub path: PathBuf,
     pub action: i32,
+    pub changed: bool,
     pub conflict: bool,
     pub error: Option<String>,
+}
+
+impl Notification {
+    pub fn merge_change(&self) -> Option<State> {
+        if !self.path.is_absolute() {
+            return None;
+        }
+        // A directory update can be a traversal notification without any local edit.
+        match self.action {
+            8 => Some(State::Deleted),
+            9 => Some(State::Added),
+            31 => Some(State::Replaced),
+            49 | 52 => Some(State::Modified),
+            10 if self.changed => Some(State::Modified),
+            _ if self.conflict => Some(State::Conflicted),
+            _ => None,
+        }
+    }
+
+    pub fn skipped(&self) -> bool {
+        // svn_wc_notify_skip, update_skip_{obstruction,working_only,access_denied}, skip_conflicted.
+        matches!(self.action, 7 | 42..=44 | 68)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,11 +356,23 @@ pub struct CommitResult {
     pub warning: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cleanup {
     pub break_locks: bool,
     pub repair_timestamps: bool,
     pub clear_cache: bool,
     pub vacuum: bool,
     pub include_externals: bool,
+}
+
+impl Default for Cleanup {
+    fn default() -> Self {
+        Self {
+            break_locks: true,
+            repair_timestamps: true,
+            clear_cache: true,
+            vacuum: true,
+            include_externals: false,
+        }
+    }
 }

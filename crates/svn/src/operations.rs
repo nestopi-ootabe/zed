@@ -249,6 +249,7 @@ pub(crate) fn execute(
                         | Operation::Update {
                             revision: Revision::Head,
                             include_externals: true,
+                            ..
                         }
                 ),
             "Use interactive sign-in only for checkout or an update with externals, without default credentials"
@@ -421,7 +422,7 @@ impl WorkingCopy<'_> {
                     entry.versioned
                         && !entry.external
                         && !entry.switched
-                        && !entry.conflicted
+                        && entry.conflict.is_none()
                         && !entry.sparse
                         && !entry.changed(),
                     "Cannot safely delete {}. Move or resolve {} first.",
@@ -478,7 +479,7 @@ impl WorkingCopy<'_> {
                 return Ok(Reply::Base(None));
             };
             if entry.directory
-                || entry.conflicted
+                || entry.conflict.is_some()
                 || entry.external
                 || entry.switched
                 || (entry.state == State::Replaced && !entry.copied)
@@ -622,6 +623,11 @@ impl WorkingCopy<'_> {
                     self.rename_candidates(&selection, staging)?,
                 ));
             }
+            StageExactMoves { renames } => {
+                self.verify_exact_moves(&selection, &renames)?;
+                self.prepare(&mut selection, &renames, false)?;
+                "Scheduled matching moves".into()
+            }
             Stage { renames } => {
                 self.prepare(&mut selection, &renames, false)?;
                 "Scheduled selected changes".into()
@@ -715,11 +721,11 @@ impl WorkingCopy<'_> {
                 self.client.delete(&paths, false, false)?;
                 "Scheduled deletion".into()
             }
-            Revert { unlock } => {
-                let stash =
-                    self.create_stash(&selection, "Backup before discard".into(), unlock)?;
-                format!("Changes discarded. Backup saved as {}", stash.id)
-            }
+            Revert { unlock } => return self.discard_changes(selection, unlock, None),
+            DiscardWithoutBackup {
+                unlock,
+                fingerprint,
+            } => return self.discard_changes(selection, unlock, Some(fingerprint)),
             RevertHunk {
                 path,
                 expected,
@@ -750,10 +756,19 @@ impl WorkingCopy<'_> {
                 write_file(&path, &restore, Some(&expected))?;
                 "Restored previous change".into()
             }
+            PreviewUpdate { revision } => {
+                let (entries, _) = self.check_update(revision)?;
+                return Ok(Reply::UpdatePreview {
+                    revision,
+                    changes: entries.len(),
+                    fingerprint: self.update_fingerprint(&entries, revision)?,
+                });
+            }
             Update {
                 revision,
                 include_externals,
-            } => self.update_to(revision, include_externals)?,
+                approved,
+            } => self.update_to(revision, include_externals, approved)?,
             Lock { comment } => {
                 ensure!(
                     selection
@@ -795,7 +810,7 @@ impl WorkingCopy<'_> {
                 ensure!(
                     entry.versioned
                         && entry.directory
-                        && !entry.conflicted
+                        && entry.conflict.is_none()
                         && !matches!(entry.state, State::Missing | State::Deleted),
                     "Select an existing, versioned folder"
                 );
@@ -848,12 +863,9 @@ impl WorkingCopy<'_> {
             Resolve(choice) => {
                 ensure!(
                     !selection.is_empty()
-                        && selection.iter().all(|entry| entry.conflicted
-                            && (choice == Resolution::Working
-                                || (!entry.directory
-                                    && entry.text == State::Conflicted
-                                    && entry.properties != State::Conflicted))),
-                    "Select unresolved conflicts. Mine/theirs require file content conflicts only."
+                        && selection.iter().all(|entry| entry.conflict.is_some()
+                            && (choice == Resolution::Working || entry.can_resolve_side())),
+                    "Select unresolved conflicts. Mine and Theirs require text-only conflicts."
                 );
                 self.backup_files(&selection, "Before conflict resolution")?;
                 for path in paths {
@@ -887,7 +899,7 @@ impl WorkingCopy<'_> {
                 )?)?
             }
             PreviewMerge { source } => return Ok(Reply::Merge(self.preview_merge(&source)?)),
-            Merge(plan) => self.merge(plan)?,
+            Merge(plan) => return self.merge(plan),
             PreviewRestore { path, revision } => {
                 return self.restore_revision(&path, revision, None);
             }
@@ -928,7 +940,7 @@ impl WorkingCopy<'_> {
             && self.local_entry(parent)?.is_some_and(|parent| {
                 parent.directory
                     && parent.versioned
-                    && !parent.conflicted
+                    && parent.conflict.is_none()
                     && matches!(parent.state, State::Normal | State::Modified)
             }))
     }
@@ -936,7 +948,7 @@ impl WorkingCopy<'_> {
     fn describe_moves(&mut self, entries: &mut [Entry]) -> Result<()> {
         let mut matches = BTreeMap::new();
         for entry in entries {
-            if entry.directory || entry.external || entry.switched || entry.conflicted {
+            if entry.directory || entry.external || entry.switched || entry.conflict.is_some() {
                 continue;
             }
             let source = entry.moved_from.as_ref().unwrap_or(&entry.path);
@@ -990,7 +1002,7 @@ impl WorkingCopy<'_> {
         show_ignored: bool,
         limit: Option<usize>,
         result: &mut Vec<Entry>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let start = result.len();
         let mut pending = vec![path.to_path_buf()];
         let ignored = self.ignored_names(path)?;
@@ -1013,11 +1025,8 @@ impl WorkingCopy<'_> {
                 if matches_ignore && !show_ignored {
                     continue;
                 }
-                if let Some(limit) = limit {
-                    ensure!(
-                        result.len() - start < limit,
-                        "More than {limit} unversioned items"
-                    );
+                if limit.is_some_and(|limit| result.len() - start >= limit) {
+                    return Ok(false);
                 }
                 let metadata = file.metadata()?;
                 let directory = metadata.is_dir();
@@ -1042,7 +1051,7 @@ impl WorkingCopy<'_> {
                 });
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     pub fn status(&mut self, options: StatusOptions) -> Result<Snapshot> {
@@ -1166,24 +1175,30 @@ impl WorkingCopy<'_> {
                     let start = entries.len();
                     // Never show a partial subtree as a complete selection. Operations
                     // re-enumerate the selected folders without the display limit.
-                    if let Err(error) = self.unversioned(
+                    const LIMIT: usize = 1_000;
+                    let reason = match self.unversioned(
                         &path,
                         true,
                         false,
-                        selection.is_none().then_some(1_000),
+                        selection.is_none().then_some(LIMIT),
                         &mut entries,
                     ) {
-                        self.client.check_cancelled()?;
-                        if selection.is_some() {
-                            return Err(error)
-                                .with_context(|| format!("Cannot read {}", path.display()));
+                        Ok(true) => continue,
+                        Ok(false) => OmittedChildren::Limit(LIMIT),
+                        Err(error) => {
+                            self.client.check_cancelled()?;
+                            if selection.is_some() {
+                                return Err(error)
+                                    .with_context(|| format!("Cannot read {}", path.display()));
+                            }
+                            OmittedChildren::Unreadable(format!("{error:#}"))
                         }
-                        entries.truncate(start);
-                        entries
-                            .get_mut(index)
-                            .context("Missing unversioned parent")?
-                            .omitted_children = Some(format!("{error:#}"));
-                    }
+                    };
+                    entries.truncate(start);
+                    entries
+                        .get_mut(index)
+                        .context("Missing unversioned parent")?
+                        .omitted_children = Some(reason);
                 }
             }
         }
@@ -1252,11 +1267,12 @@ impl WorkingCopy<'_> {
                     && (!entry.versioned
                         || (entry.revision == expected.revision
                             && entry.repository_path == expected.repository_path
+                            && entry.changelist == expected.changelist
                             && entry.copied == expected.copied
                             && entry.copy_from == expected.copy_from
                             && entry.properties == expected.properties
                             && entry.partner() == expected.partner()
-                            && entry.conflicted == expected.conflicted
+                            && entry.conflict == expected.conflict
                             && entry.local_lock == expected.local_lock))
                     && entry.stamp == expected.stamp,
                 "The status of {} changed. Refresh the SVN panel.",
@@ -1395,7 +1411,7 @@ impl WorkingCopy<'_> {
             self.local_entry(&directory)?
                 .is_some_and(|entry| entry.versioned
                     && entry.directory
-                    && !entry.conflicted
+                    && entry.conflict.is_none()
                     && matches!(entry.state, State::Normal | State::Modified | State::Added)),
             "Select a versioned folder"
         );
@@ -1442,7 +1458,7 @@ impl WorkingCopy<'_> {
         let mut moves = BTreeSet::new();
         for entry in selected.iter() {
             ensure!(
-                !entry.conflicted
+                entry.conflict.is_none()
                     && !entry.external
                     && !entry.switched
                     && !matches!(
@@ -1459,14 +1475,16 @@ impl WorkingCopy<'_> {
             ensure!(entry.changed(), "Not a change: {}", entry.path.display());
             if entry.state == State::Missing {
                 verify_absent(&entry.path)?;
-                let target = text(&entry.path)?;
-                ensure!(
-                    !entry.properties.changed()
-                        && self.client.properties(target, Revision::Working)?
-                            == self.client.properties(target, Revision::Base)?,
-                    "{} is missing and has property changes. Restore the file before scheduling a deletion or move.",
-                    entry.path.display()
-                );
+                if !renames.iter().any(|pair| pair.source == entry.path) {
+                    let target = text(&entry.path)?;
+                    ensure!(
+                        !entry.properties.changed()
+                            && self.client.properties(target, Revision::Working)?
+                                == self.client.properties(target, Revision::Base)?,
+                        "{} is missing and has property changes. Restore the file before scheduling a deletion.",
+                        entry.path.display()
+                    );
+                }
             }
             let root = self.root.clone();
             for parent in entry
@@ -1671,7 +1689,7 @@ impl WorkingCopy<'_> {
             if entry.switched
                 || entry.external
                 || entry.sparse
-                || entry.conflicted
+                || entry.conflict.is_some()
                 || matches!(
                     entry.state,
                     State::Missing | State::Obstructed | State::Incomplete

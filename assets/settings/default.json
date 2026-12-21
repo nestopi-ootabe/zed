@@ -1096,6 +1096,9 @@
     // Show "absolute" or "relative" dates in graph rows.
     "date_style": "absolute",
   },
+  "svn": {
+    "dock": "left",
+  },
   "git_panel": {
     // Show "relative" or "absolute" dates in commit history.
     "date_style": "relative",

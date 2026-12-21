@@ -16,6 +16,7 @@ anyhow.workspace = true
 buffer_diff.workspace = true
 chrono.workspace = true
 collections.workspace = true
+dirs.workspace = true
 editor.workspace = true
 file_icons.workspace = true
 fs.workspace = true
@@ -38,9 +39,9 @@ svn.workspace = true
 tempfile.workspace = true
 theme.workspace = true
 ui.workspace = true
+unicode-width.workspace = true
 util.workspace = true
 workspace.workspace = true
-zip = { version = "9.1.3", default-features = false }
 
 [dev-dependencies]
 theme_settings.workspace = true

@@ -23,6 +23,8 @@ pub struct Repository {
     pub(crate) backend: Option<Arc<Backend>>,
     pub snapshot: Snapshot,
     pub locks: BTreeMap<PathBuf, Entry>,
+    // A single-path check can be newer than the last full server query.
+    pub(super) unlocked_checks: BTreeMap<PathBuf, bool>,
     pub version: u64,
     pub generation: u64,
     changes: u64,
@@ -52,6 +54,7 @@ impl Repository {
             backend: None,
             snapshot: Snapshot::default(),
             locks: BTreeMap::new(),
+            unlocked_checks: BTreeMap::new(),
             version: 0,
             generation: 0,
             changes: 0,
@@ -84,12 +87,14 @@ impl Repository {
         {
             self.generation += 1;
             self.locks.clear();
+            self.unlocked_checks.clear();
             self.snapshot = Snapshot::default();
             self.last_remote = None;
             self.remote_failure = false;
         }
         if let Some(checked) = snapshot.checked_millis {
             self.last_remote = Some(checked);
+            self.unlocked_checks.clear();
             self.remote_failure = false;
             self.locks = snapshot
                 .entries
@@ -98,16 +103,29 @@ impl Repository {
                 .map(|entry| (entry.path.clone(), entry.clone()))
                 .collect();
         } else {
+            snapshot.checked_millis = self.snapshot.checked_millis;
             snapshot.incoming = self.snapshot.incoming;
+            let mut previous = std::mem::take(&mut self.locks);
             for entry in &mut snapshot.entries {
-                if let Some(lock) = self.locks.get_mut(&entry.path) {
-                    if lock.local_lock != entry.local_lock {
-                        lock.remote_checked = false;
-                        continue;
+                if let Some(lock) = previous.remove(&entry.path) {
+                    if lock.local_lock == entry.local_lock {
+                        entry.invalid_local_lock = lock.invalid_local_lock;
+                        entry.remote_lock = lock.remote_lock;
+                        entry.remote_checked = lock.remote_checked;
+                    } else {
+                        self.unlocked_checks.insert(entry.path.clone(), false);
                     }
-                    entry.remote_lock = lock.remote_lock.clone();
-                    entry.remote_checked = lock.remote_checked && !self.remote_failure;
-                    lock.clone_from(entry);
+                }
+                if entry.local_lock.is_some() || entry.remote_lock.is_some() {
+                    self.locks.insert(entry.path.clone(), entry.clone());
+                }
+            }
+            // A local status omits unchanged files locked in other working copies.
+            for (path, lock) in previous {
+                if lock.local_lock.is_none() {
+                    self.locks.insert(path, lock);
+                } else {
+                    self.unlocked_checks.insert(path, false);
                 }
             }
         }
@@ -115,10 +133,34 @@ impl Repository {
         self.snapshot = snapshot;
     }
 
+    pub(super) fn verified_unlocked(&self, path: &Path) -> bool {
+        self.unlocked_checks
+            .get(path)
+            .copied()
+            .unwrap_or(self.last_remote.is_some() && !self.remote_failure)
+    }
+
+    fn unverify_lock(&mut self, path: &Path) {
+        self.unlocked_checks.insert(path.to_path_buf(), false);
+        if let Some(entry) = self.locks.get_mut(path) {
+            entry.invalidate_lock_check();
+        }
+        if let Ok(index) = self
+            .snapshot
+            .entries
+            .binary_search_by(|entry| entry.path.as_path().cmp(path))
+            && let Some(entry) = self.snapshot.entries.get_mut(index)
+        {
+            entry.invalidate_lock_check();
+        }
+        self.version += 1;
+    }
+
     fn unverify_locks(&mut self) {
         self.last_remote = None;
+        self.unlocked_checks.clear();
         for entry in self.locks.values_mut().chain(&mut self.snapshot.entries) {
-            entry.remote_checked = false;
+            entry.invalidate_lock_check();
         }
         self.version += 1;
     }
@@ -139,11 +181,70 @@ impl Repository {
     }
 }
 
+#[cfg(test)]
+#[gpui::test]
+fn local_status_tracks_lock_tokens_without_losing_remote_locks(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        cx.set_global(Registry::default());
+        let root = Path::new(r"C:\wc");
+        let repository = Repository::shared(root, cx);
+        repository.update(cx, |repo, _| {
+            let lock = |token: &str| svn::Lock {
+                token: token.into(),
+                owner: "same owner".into(),
+                created_micros: 1,
+                comment: String::new(),
+            };
+            let file =
+                |path: &str, local: Option<&str>, remote: Option<&str>, remote_checked| Entry {
+                    path: root.join(path),
+                    local_lock: local.map(lock),
+                    remote_lock: remote.map(lock),
+                    remote_checked,
+                    versioned: true,
+                    state: svn::State::Normal,
+                    ..Default::default()
+                };
+            repo.status(Snapshot {
+                checked_millis: Some(10),
+                entries: vec![
+                    file("broken", Some("old"), None, true),
+                    file("elsewhere", None, Some("other"), true),
+                    file("released", Some("token"), Some("token"), true),
+                    file("replaced", Some("local"), Some("stolen"), true),
+                ],
+                ..Default::default()
+            });
+            repo.unverify_locks();
+            repo.status(Snapshot {
+                entries: vec![
+                    file("broken", Some("old"), None, false),
+                    file("new", Some("new"), None, false),
+                    file("replaced", Some("local"), None, false),
+                ],
+                ..Default::default()
+            });
+            assert!(!repo.locks.contains_key(&root.join("released")));
+            let state = |name: &str| repo.locks.get(&root.join(name)).map(Entry::lock_state);
+            assert_eq!(state("broken"), Some(svn::LockState::Broken));
+            assert_eq!(state("elsewhere"), Some(svn::LockState::Unknown));
+            assert_eq!(state("new"), Some(svn::LockState::Unknown));
+            assert_eq!(state("replaced"), Some(svn::LockState::Stolen));
+            repo.status(Snapshot {
+                entries: vec![file("replaced", Some("replacement"), None, false)],
+                ..Default::default()
+            });
+            assert!(repo.locks.get(&root.join("replaced")).is_some_and(|entry| {
+                entry.lock_state() == svn::LockState::Unknown && !entry.invalid_local_lock
+            }));
+        });
+    });
+}
+
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct LastOptions {
     pub repository: String,
-    pub branch_source: Option<String>,
     pub branch_parent: Option<String>,
     pub branch_revision: Option<i32>,
     pub checkout_branch: Option<bool>,
@@ -152,9 +253,6 @@ pub(super) struct LastOptions {
     pub unlock_stash: Option<bool>,
     pub unlock_discard: Option<bool>,
     pub remove_stash: Option<bool>,
-    pub repair: bool,
-    pub clear_cache: bool,
-    pub vacuum: bool,
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -166,10 +264,11 @@ struct PanelState {
     name: String,
     flat: bool,
     scoped: bool,
-    show_ignored: bool,
     show_locks: Option<bool>,
     unversioned: Option<bool>,
     comparison: diff::ViewOptions,
+    log_split: Option<f32>,
+    stash_split: Option<f32>,
 }
 
 pub struct Browser {
@@ -192,13 +291,15 @@ pub struct Browser {
     pub commit: Entity<Editor>,
     pub log: Vec<LogEntry>,
     pub log_revisions: Option<(i32, i32)>,
+    pub(super) log_split: f32,
+    pub(super) stash_split: f32,
+    save_log_split: Task<()>,
     pub log_path: Option<PathBuf>,
     pub stashes: Vec<StashSummary>,
-    pub files: BTreeMap<PathBuf, Vec<Entry>>,
     pub messages: Vec<(bool, String)>,
     pub credentials: Option<((String, String), Credentials)>,
     generation: u64,
-    pub undo: Vec<Operation>,
+    pub undo: Vec<Arc<UndoChange>>,
     pub comparisons: Vec<WeakEntity<diff::DiffView>>,
     pub preview: diff::Navigation,
     pub refresh_view: Option<WeakEntity<diff::DiffView>>,
@@ -206,6 +307,7 @@ pub struct Browser {
     previous: LastOptions,
     pub active: bool,
     one_shot: bool,
+    pub(super) panel_open: bool,
     pub active_path: Option<PathBuf>,
     pub lock_subscription: Option<Subscription>,
     pub lock_prompted: bool,
@@ -215,6 +317,7 @@ pub struct Browser {
     pub message_history: Vec<String>,
     pub compare_stash: Option<String>,
     pub pending_action: Option<Command>,
+    pub(super) pending_stash: Option<(Vec<Entry>, String)>,
     pub pending_command: Option<PendingCommand>,
     pub pending_page: Option<Page>,
     pub rename_selection: Vec<Entry>,
@@ -224,7 +327,7 @@ pub struct Browser {
     pub branch_checkout: bool,
     pub log_exhausted: bool,
     pub search_all: bool,
-    pub merge_selection: bool,
+    merge_selection: Option<BTreeSet<PathBuf>>,
     pub draft_counter: Arc<std::sync::Mutex<u64>>,
     pub draft_id: u64,
     pub error: bool,
@@ -233,13 +336,19 @@ pub struct Browser {
     pub drafts_path: PathBuf,
     pub last_version: u64,
     last_changes: u64,
-    reload_page: bool,
+    pub(super) reload_page: Option<Page>,
     pub schedule: Task<()>,
     periodic: Task<()>,
     tick: Task<()>,
     pending_refresh: bool,
     pending_remote: bool,
     _subscriptions: Vec<Subscription>,
+}
+
+pub(super) struct UndoChange {
+    pub path: PathBuf,
+    pub expected: Vec<u8>,
+    pub restore: Vec<u8>,
 }
 
 pub(super) struct PendingCommand {
@@ -290,16 +399,15 @@ impl Browser {
             cx.observe_in(&repository, window, |this, repository, window, cx| {
                 let repo = repository.read(cx);
                 let changes = repo.changes;
-                if repo.invalidated {
-                    this.files.clear();
-                    this.reload_page |= this.page == Page::Files;
-                }
                 if this.generation != repo.generation {
                     this.generation = repo.generation;
                     this.credentials = None;
                     this.previous = LastOptions::default();
                     this.pending_action = None;
+                    this.pending_stash = None;
                     this.pending_command = None;
+                    this.merge_selection = None;
+                    this.reload_page = None;
                     this.pending_page = None;
                     this.pending_lock = None;
                     this.deferred = None;
@@ -323,7 +431,6 @@ impl Browser {
                     this.page = Page::Changes;
                     this.filters
                         .update(cx, |editor, cx| editor.clear(window, cx));
-                    this.files.clear();
                     this.message_history.clear();
                     this.commit
                         .update(cx, |editor, cx| editor.clear(window, cx));
@@ -338,15 +445,14 @@ impl Browser {
                     this.preview.cancel();
                     this.deferred = None;
                     this.refresh_view = None;
-                    this.files.clear();
                     this.stashes.clear();
-                    this.stash_checked.clear();
                     this.log.clear();
                     this.log_exhausted = false;
                     this.log_revisions = None;
                     this.lock_files = None;
                     this.search_all = false;
-                    this.reload_page = matches!(this.page, Page::Files | Page::Stashes | Page::Log);
+                    this.reload_page =
+                        matches!(this.page, Page::Stashes | Page::Log).then_some(this.page);
                 }
                 if !this.active || (this.one_shot && this.pending_command.is_none()) {
                     return;
@@ -367,7 +473,11 @@ impl Browser {
                             cx,
                         );
                     } else if repository.read(cx).refresh_succeeded {
-                        this.command(pending.command, pending.row, window, cx);
+                        if let Err(error) =
+                            this.dispatch(pending.command, pending.row, true, window, cx)
+                        {
+                            this.message(true, format!("{error:#}"), cx);
+                        }
                     } else {
                         this.message(
                             true,
@@ -451,10 +561,15 @@ impl Browser {
                     this.message_history = state.history;
                     this.previous = state.previous;
                     this.comparison = state.comparison;
+                    if let Some(split) = state.log_split {
+                        this.log_split = split.clamp(0.15, 0.85);
+                    }
+                    if let Some(split) = state.stash_split {
+                        this.stash_split = split.clamp(0.15, 0.85);
+                    }
                     this.display_name = state.name;
                     this.tree.flat = state.flat;
                     this.scoped = state.scoped;
-                    this.tree.show_ignored = state.show_ignored;
                     if let Some(value) = state.show_locks {
                         this.settings.show_locks = value;
                     }
@@ -502,9 +617,11 @@ impl Browser {
             commit,
             log: Vec::new(),
             log_revisions: None,
+            log_split: 0.5,
+            stash_split: 0.5,
+            save_log_split: Task::ready(()),
             log_path: None,
             stashes: Vec::new(),
-            files: BTreeMap::new(),
             messages: Vec::new(),
             credentials: None,
             undo: Vec::new(),
@@ -515,6 +632,7 @@ impl Browser {
             previous: LastOptions::default(),
             active: false,
             one_shot: false,
+            panel_open: false,
             active_path: None,
             lock_subscription: None,
             lock_prompted: false,
@@ -524,6 +642,7 @@ impl Browser {
             message_history: Vec::new(),
             compare_stash: None,
             pending_action: None,
+            pending_stash: None,
             pending_command: None,
             pending_page: None,
             rename_selection: vec![],
@@ -533,7 +652,7 @@ impl Browser {
             branch_checkout: false,
             log_exhausted: false,
             search_all: false,
-            merge_selection: false,
+            merge_selection: None,
             draft_counter: Arc::new(std::sync::Mutex::new(0)),
             draft_id: 0,
             error: false,
@@ -542,7 +661,7 @@ impl Browser {
             drafts_path,
             last_version: 0,
             last_changes,
-            reload_page: false,
+            reload_page: None,
             schedule: Task::ready(()),
             periodic: Task::ready(()),
             tick: Task::ready(()),
@@ -550,6 +669,28 @@ impl Browser {
             pending_remote: false,
             _subscriptions: subscriptions,
         }
+    }
+
+    pub(super) fn resize_log(&mut self, split: f32, cx: &mut Context<Self>) {
+        let split = split.clamp(0.15, 0.85);
+        let current = if self.page == Page::Stashes {
+            &mut self.stash_split
+        } else {
+            &mut self.log_split
+        };
+        if *current == split {
+            return;
+        }
+        *current = split;
+        cx.notify();
+        self.save_log_split = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            if let Some(browser) = this.upgrade() {
+                browser.update(cx, |browser, cx| browser.persist_draft(cx));
+            }
+        });
     }
 
     pub fn persist_draft(&mut self, cx: &mut Context<Self>) {
@@ -564,12 +705,13 @@ impl Browser {
         let state = PanelState {
             previous: self.previous.clone(),
             comparison: self.comparison,
+            log_split: Some(self.log_split),
+            stash_split: Some(self.stash_split),
             message,
             history,
             name,
             flat: self.tree.flat,
             scoped: self.scoped,
-            show_ignored: self.tree.show_ignored,
             show_locks: settings
                 .filter(|default| self.settings.show_locks != default.show_locks)
                 .map(|_| self.settings.show_locks),
@@ -628,6 +770,57 @@ impl Browser {
             .unwrap_or(self.root.path.as_os_str())
             .to_string_lossy()
             .into_owned()
+    }
+
+    pub(super) fn undo_for(&self, path: Option<&Path>) -> Option<&Arc<UndoChange>> {
+        self.undo
+            .iter()
+            .rev()
+            .find(|change| path.is_none_or(|path| change.path == path))
+    }
+
+    fn show_undo(&self, change: &Arc<UndoChange>, cx: &mut Context<Self>) {
+        let name = change
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let text = format!("SVN · Reverted a change in {name}");
+        let workspace = self.workspace.clone();
+        let browser = cx.weak_entity();
+        let change = Arc::downgrade(change);
+        cx.defer(move |cx| {
+            if let Some(workspace) = workspace.upgrade() {
+                workspace.update(cx, |workspace, cx| {
+                    let id = workspace::notifications::NotificationId::unique::<UndoChange>();
+                    let toast = workspace::Toast::new(id, text).autohide().on_click(
+                        "Undo",
+                        move |window, cx| {
+                            browser
+                                .update(cx, |browser, cx| {
+                                    let Some(change) = change.upgrade().filter(|change| {
+                                        browser.active
+                                            && browser
+                                                .undo_for(Some(&change.path))
+                                                .is_some_and(|latest| Arc::ptr_eq(change, latest))
+                                    }) else {
+                                        browser.message(
+                                            true,
+                                            "This undo is no longer available.".into(),
+                                            cx,
+                                        );
+                                        return;
+                                    };
+                                    let row = Row::path(change.path.clone(), None, false, 0, false);
+                                    browser.command(Command::Undo, Some(row), window, cx);
+                                })
+                                .log_err();
+                        },
+                    );
+                    workspace.show_toast(toast, cx);
+                });
+            }
+        });
     }
 
     pub fn message(&mut self, error: bool, message: String, cx: &mut Context<Self>) {
@@ -716,7 +909,8 @@ impl Browser {
                 } else {
                     entry.local_lock = None;
                     entry.remote_lock = None;
-                    entry.remote_checked = repo.last_remote.is_some() && !repo.remote_failure;
+                    entry.invalid_local_lock = false;
+                    entry.remote_checked = repo.verified_unlocked(&entry.path);
                 }
             }
         }
@@ -742,17 +936,18 @@ impl Browser {
                         && !entry.external
                 })
         });
-        if self.merge_selection {
+        if let Some(paths) = self.merge_selection.take() {
             self.checked = repo
                 .snapshot
                 .entries
                 .iter()
-                .filter(|entry| entry.changed() && entry.versioned)
+                .filter(|entry| entry.changed() && entry.versioned && paths.contains(&entry.path))
                 .map(|entry| entry.path.clone())
                 .collect();
-            self.merge_selection = false;
         }
-        self.rebuild(cx);
+        if self.reload_page != Some(self.page) || !matches!(self.page, Page::Stashes | Page::Log) {
+            self.rebuild_from(0, true, cx);
+        }
         self.schedule_gutter(true, window, cx);
     }
 
@@ -772,6 +967,21 @@ impl Browser {
         if self.repository.read(cx).job.is_none() {
             self.refresh(false, window, cx);
         }
+    }
+
+    pub fn set_panel_open(
+        &mut self,
+        open: bool,
+        active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self.panel_open != open;
+        self.panel_open = open;
+        if changed && active && self.monitoring() {
+            self.start_periodic(window, cx);
+        }
+        self.set_active(active, window, cx);
     }
 
     pub fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -836,7 +1046,7 @@ impl Browser {
             || self.pending_refresh
         {
             self.pending_refresh = false;
-            let remote = std::mem::take(&mut self.pending_remote) || self.remote_due(cx);
+            let remote = std::mem::take(&mut self.pending_remote);
             self.refresh(remote, window, cx);
         } else {
             self.reload_visible_page(window, cx);
@@ -844,41 +1054,73 @@ impl Browser {
     }
 
     fn reload_visible_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active && self.reload_page && self.repository.read(cx).job.is_none() {
-            self.reload_page = false;
-            match self.page {
-                Page::Log => self.load_log(self.log_path.clone(), Revision::Head, window, cx),
-                Page::Files => self.load_files(window, cx),
-                Page::Stashes => self.load_stashes(window, cx),
+        if self.active
+            && !self.pending_remote
+            && self.repository.read(cx).job.is_none()
+            && let Some(page) = self.reload_page.take()
+        {
+            match page {
+                Page::Log if self.page == Page::Log => {
+                    self.load_log(self.log_path.clone(), Revision::Head, window, cx)
+                }
+                Page::Stashes if self.page == Page::Stashes => self.load_stashes(window, cx),
+                Page::Locks
+                    if self.lock_files.is_some() && !self.repository.read(cx).remote_failure =>
+                {
+                    self.load_lock_files(window, cx)
+                }
                 _ => {}
             }
         }
     }
 
-    fn remote_due(&self, cx: &App) -> bool {
-        (self.settings.auto_check_locks || self.settings.auto_check_incoming)
-            && self.repository.read(cx).last_remote.is_none_or(|last| {
-                svn::now_millis().saturating_sub(last) >= 1000 * u64::from(self.settings.interval)
-            })
+    pub(super) fn check_incoming(&self) -> bool {
+        self.settings.auto_check_incoming.unwrap_or(self.panel_open)
+    }
+
+    fn last_periodic_check(&self, cx: &App) -> Option<u64> {
+        let repo = self.repository.read(cx);
+        if self.check_incoming() {
+            repo.snapshot.checked_millis
+        } else {
+            repo.last_remote
+        }
     }
 
     fn start_periodic(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.periodic = Task::ready(());
-        if self.settings.auto_check_locks || self.settings.auto_check_incoming {
+        if self.settings.auto_check_locks || self.check_incoming() {
             let interval = Duration::from_secs(self.settings.interval.into());
+            // Give the first local status a head start, including when offline.
+            let mut delay = if self.panel_open && self.last_periodic_check(cx).is_some() {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(1)
+            };
             self.periodic = cx.spawn_in(window, async move |this, cx| {
                 loop {
-                    cx.background_executor().timer(interval).await;
-                    if this
-                        .update_in(cx, |this, window, cx| {
-                            if this.active && this.remote_due(cx) {
-                                this.refresh(true, window, cx);
-                            }
-                        })
-                        .is_err()
-                    {
-                        return;
+                    if !delay.is_zero() {
+                        cx.background_executor().timer(delay).await;
                     }
+                    let Ok(Some(next)) = this.update_in(cx, |this, window, cx| {
+                        if !this.monitoring()
+                            || !(this.settings.auto_check_locks || this.check_incoming())
+                        {
+                            return None;
+                        }
+                        if let Some(last) = this.last_periodic_check(cx) {
+                            let elapsed =
+                                Duration::from_millis(svn::now_millis().saturating_sub(last));
+                            if elapsed < interval {
+                                return Some(interval - elapsed);
+                            }
+                        }
+                        this.refresh(true, window, cx);
+                        Some(interval)
+                    }) else {
+                        return;
+                    };
+                    delay = next;
                 }
             });
         }
@@ -1116,7 +1358,7 @@ impl Browser {
             );
             return;
         }
-        if operation.modifies_files() {
+        if operation.modifies_files() || matches!(operation, Operation::PreviewUpdate { .. }) {
             let buffers = self.dirty_buffers(cx);
             if !buffers.is_empty() {
                 let root = self.root.clone();
@@ -1184,6 +1426,7 @@ impl Browser {
             }
             Operation::Restore(plan) => under(&plan.path),
             Operation::Update { .. }
+            | Operation::PreviewUpdate { .. }
             | Operation::Merge(_)
             | Operation::Commit(svn::CommitOptions {
                 update_after: true, ..
@@ -1366,6 +1609,10 @@ impl Browser {
                 } else if matches!(operation, Operation::LockTargets { .. }) && result.is_err() {
                     repo.remote_failure = true;
                     repo.unverify_locks();
+                } else if let Operation::Inspect { path, remote: true } = &operation
+                    && result.is_err()
+                {
+                    repo.unverify_lock(path);
                 }
                 if matches!(operation, Operation::Lock { .. } | Operation::Unlock(_)) {
                     repo.invalidated = true;
@@ -1481,45 +1728,70 @@ impl Browser {
             Operation::Lock { .. }
                 | Operation::Unlock(_)
                 | Operation::Revert { unlock: true }
+                | Operation::DiscardWithoutBackup { unlock: true, .. }
                 | Operation::Stash(svn::StashAction::Create { unlock: true, .. })
         );
-        let update_files = matches!(self.page, Page::Files);
         match result {
             Err(error) => {
                 self.search_all = false;
                 self.refresh_view = None;
                 self.pending_action = None;
+                self.pending_stash = None;
                 self.deferred = None;
                 self.rename_selection.clear();
                 self.message(true, format!("{error:#}"), cx);
+                if self.monitoring()
+                    && matches!(
+                        operation,
+                        Operation::Status(StatusOptions {
+                            remote: true,
+                            directory: None,
+                            ..
+                        })
+                    )
+                {
+                    self.refresh(false, window, cx);
+                }
             }
-            Ok(Reply::Status(snapshot)) => {
+            Ok(Reply::DiscardBackupFailed {
+                error,
+                selection,
+                fingerprint,
+            }) => {
+                self.message(true, error.clone(), cx);
+                if self.active
+                    && let Operation::Revert { unlock } = operation
+                {
+                    self.confirm_unprotected_discard(
+                        selection,
+                        unlock,
+                        fingerprint,
+                        error,
+                        window,
+                        cx,
+                    );
+                }
+                return;
+            }
+            Ok(Reply::Status(_)) => {
                 if let Operation::Status(options) = operation {
-                    if let Some(directory) = options.directory {
-                        self.cache_files(directory, snapshot.entries, options.recursive);
-                        self.rebuild(cx);
-                        self.load_files(window, cx);
-                    } else {
-                        if options.remote && !self.error {
-                            let count = self.repository.read(cx).locks.len();
-                            self.message(false, format!("Checked server · {count} lock(s)"), cx);
-                        }
-                        if self.one_shot {
-                            return;
-                        }
-                        if self.reload_page {
-                            self.reload_visible_page(window, cx);
-                        } else if update_files {
-                            self.files.clear();
-                            self.load_files(window, cx);
-                        } else if self.page == Page::Stashes {
-                            self.load_stashes(window, cx);
-                        } else if self.page == Page::Log
-                            && options.remote
-                            && self.settings.auto_check_incoming
-                        {
-                            self.check_log(window, cx);
-                        }
+                    if options.remote && !self.error {
+                        let count = self.repository.read(cx).locks.len();
+                        self.message(
+                            false,
+                            format!("Checked server · {}", commands::count_label(count, "lock")),
+                            cx,
+                        );
+                    }
+                    if self.one_shot {
+                        return;
+                    }
+                    if self.reload_page.is_some() {
+                        self.reload_visible_page(window, cx);
+                    } else if self.page == Page::Stashes {
+                        self.load_stashes(window, cx);
+                    } else if self.page == Page::Log && options.remote && self.check_incoming() {
+                        self.check_log(window, cx);
                     }
                 }
             }
@@ -1534,11 +1806,11 @@ impl Browser {
                 let target = self.refresh_view.take();
                 if let Operation::Diff { comparison, limit } = operation {
                     let detail = format!(
-                        "This comparison exceeds {} MiB per side. Loading up to 64 MiB per side may slow down the editor. Your default limit will stay the same.",
+                        "Over {} MiB per side. Load up to 64 MiB per side for this comparison?",
                         limit / (1024 * 1024)
                     );
                     self.ask(
-                        dialog::Form::new("Load Large Comparison?", "Load Once").detail(detail),
+                        dialog::Form::new("Preview Limit Exceeded", "Load Once").detail(detail),
                         window,
                         cx,
                         move |this, _, window, cx| {
@@ -1583,6 +1855,56 @@ impl Browser {
             }
             Ok(Reply::Preview(preview)) => self.review_ignore(operation, preview, window, cx),
             Ok(Reply::Merge(plan)) => self.review_merge(plan, window, cx),
+            Ok(Reply::Merged { message, paths }) => {
+                self.message(false, message, cx);
+                if let Operation::Merge(plan) = &operation {
+                    self.previous = self.previous_options(cx);
+                    self.previous.merge_source = svn::history_url(&plan.source);
+                    self.persist_draft(cx);
+                }
+                self.merge_selection = Some(paths);
+                self.switch_page(Page::Changes, true, window, cx);
+            }
+            Ok(Reply::UpdatePreview {
+                revision,
+                changes,
+                fingerprint,
+            }) => {
+                let (detail, confirmation) = if changes == 0 {
+                    (
+                        "No local versioned changes.".into(),
+                        format!("Update to r{revision}"),
+                    )
+                } else {
+                    (
+                        format!(
+                            "Back up and discard {} before updating.",
+                            commands::count_label(changes, "local versioned change")
+                        ),
+                        format!("Discard changes and update to r{revision}"),
+                    )
+                };
+                let form = dialog::Form::new("Update Working Copy", "Update")
+                    .detail(format!("{}\n{detail}", self.root.path.display()))
+                    .check(&confirmation, false);
+                self.ask(form, window, cx, move |this, answers, window, cx| {
+                    anyhow::ensure!(
+                        answers.checked(&confirmation),
+                        "Confirm the update to r{revision} first"
+                    );
+                    this.run(
+                        Operation::Update {
+                            revision: Revision::Number(revision),
+                            include_externals: false,
+                            approved: Some(fingerprint),
+                        },
+                        vec![],
+                        window,
+                        cx,
+                    );
+                    Ok(())
+                });
+            }
             Ok(Reply::Restore(plan)) => {
                 let mut details = format!(
                     "Restore {} to r{} without changing BASE.",
@@ -1630,7 +1952,7 @@ impl Browser {
                         self.log_revisions = Some((base_revision, last_changed));
                         if limit == 1 {
                             if entries.first() == self.log.first() {
-                                self.rebuild(cx);
+                                self.rebuild_from(0, true, cx);
                             } else {
                                 self.load_log(self.log_path.clone(), Revision::Head, window, cx);
                             }
@@ -1652,7 +1974,7 @@ impl Browser {
                     let log_start = self.log.len();
                     self.log.extend(entries);
                     self.log.append(&mut tail);
-                    self.rebuild_from(log_start, cx);
+                    self.rebuild_from(log_start, true, cx);
                     if self.search_all
                         && self.active
                         && self.page == Page::Log
@@ -1664,12 +1986,33 @@ impl Browser {
                     }
                 }
             }
+            Ok(Reply::StashReady) => {
+                if let Some((selection, warning)) = self.pending_stash.take()
+                    && let Err(error) =
+                        self.confirm_selection(Command::Stash, selection, warning, window, cx)
+                {
+                    self.message(true, format!("{error:#}"), cx);
+                }
+            }
             Ok(Reply::Stashes { stashes, warnings }) => {
                 self.stashes = stashes;
+                if let Some(id) = &self.tree.stash_selection {
+                    if let Some(stash) = self.stashes.iter().find(|stash| stash.id == *id) {
+                        let available = stash
+                            .items
+                            .iter()
+                            .map(|item| &item.path)
+                            .collect::<BTreeSet<_>>();
+                        self.stash_checked.retain(|path| available.contains(path));
+                    } else {
+                        self.tree.stash_selection = None;
+                        self.stash_checked.clear();
+                    }
+                }
                 if !warnings.is_empty() {
                     self.message(true, warnings.join("\n"), cx);
                 }
-                self.rebuild(cx);
+                self.rebuild_from(0, true, cx);
             }
             Ok(Reply::Undo {
                 path,
@@ -1677,41 +2020,35 @@ impl Browser {
                 restore,
             }) => {
                 diff::refresh_hunks(self, &path, &restore, &expected, window, cx);
-                self.undo.push(Operation::UndoHunk {
+                let change = Arc::new(UndoChange {
                     path,
                     expected,
                     restore,
                 });
+                if self.active {
+                    self.show_undo(&change, cx);
+                }
+                self.undo.push(change);
                 let mut size = 0;
                 let keep = self
                     .undo
                     .iter()
                     .rev()
                     .take(20)
-                    .take_while(|operation| {
-                        if let Operation::UndoHunk {
-                            expected, restore, ..
-                        } = operation
-                        {
-                            size += expected.len() + restore.len();
-                        }
+                    .take_while(|change| {
+                        size += change.expected.len() + change.restore.len();
                         size <= 32 * 1024 * 1024
                     })
                     .count()
                     .max(1);
                 self.undo.drain(..self.undo.len().saturating_sub(keep));
-                self.message(
-                    false,
-                    "Change reverted. Use Undo Hunk Revert to restore it.".into(),
-                    cx,
-                );
+                self.message(false, "Change reverted".into(), cx);
             }
             Ok(Reply::Completed(message)) => {
                 self.message(false, message, cx);
                 let mut previous = self.previous_options(cx);
                 let remember = match &operation {
                     Operation::Branch {
-                        source,
                         destination,
                         revision,
                         ..
@@ -1720,16 +2057,11 @@ impl Browser {
                             Revision::Number(number) => Some(*number),
                             _ => None,
                         };
-                        previous.branch_source = svn::history_url(source);
                         previous.branch_parent = svn::history_url(destination).and_then(|url| {
                             let parent = url.trim_end_matches('/').rsplit_once('/')?.0;
                             svn::history_url(&format!("{parent}/"))
                         });
                         previous.checkout_branch = Some(self.branch_checkout);
-                        true
-                    }
-                    Operation::Merge(plan) => {
-                        previous.merge_source = svn::history_url(&plan.source);
                         true
                     }
                     Operation::Ignore {
@@ -1741,10 +2073,8 @@ impl Browser {
                         true
                     }
                     Operation::Cleanup(options) => {
-                        previous.repair = options.repair_timestamps;
-                        previous.vacuum = options.vacuum;
-                        previous.clear_cache = options.clear_cache;
-                        true
+                        self.save_cleanup_options(options.clone(), cx);
+                        false
                     }
                     _ => false,
                 };
@@ -1780,10 +2110,6 @@ impl Browser {
                             });
                         }
                     }
-                    Operation::Merge(_) => {
-                        self.merge_selection = true;
-                        self.switch_page(Page::Changes, true, window, cx);
-                    }
                     Operation::Stash(_) => {
                         self.stash_checked.clear();
                     }
@@ -1793,8 +2119,10 @@ impl Browser {
                         restore,
                     } => {
                         diff::refresh_hunks(self, &path, &expected, &restore, window, cx);
-                        if let Some(index) = self.undo.iter().rposition(|operation| {
-                            matches!(operation, Operation::UndoHunk { path: file, expected: previous, restore: saved } if file == &path && previous == &expected && saved == &restore)
+                        if let Some(index) = self.undo.iter().rposition(|change| {
+                            change.path == path
+                                && change.expected == expected
+                                && change.restore == restore
                         }) {
                             self.undo.remove(index);
                         }
@@ -1828,7 +2156,7 @@ impl Browser {
             self.pending_lock = None;
         }
         self.active_path = Some(path.clone());
-        if self.page == Page::Changes || self.page == Page::Files {
+        if self.page == Page::Changes {
             self.select_path(&path, cx);
         }
         self.watch_lock(path, window, cx);
@@ -1866,6 +2194,7 @@ fn activity(operation: &Operation) -> &'static str {
         Operation::Diff { .. } => "Comparing",
         Operation::Log { .. } | Operation::Blame(_) => "Loading history",
         Operation::Commit(_) => "Committing",
+        Operation::PreviewUpdate { .. } => "Checking update",
         Operation::Update { .. } => "Updating",
         Operation::Stash(_) => "Stashes",
         Operation::Merge(_) | Operation::PreviewMerge { .. } => "Merging",

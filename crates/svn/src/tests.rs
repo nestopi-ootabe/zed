@@ -139,7 +139,7 @@ fn working_copy_workflows() -> Result<()> {
     let selection = vec![fixture.entry("Sources/λ@.txt")?];
     fixture.execute(
         Operation::Stash(StashAction::Create {
-            message: "work".into(),
+            message: "  ".into(),
             unlock: false,
         }),
         selection,
@@ -150,7 +150,13 @@ fn working_copy_workflows() -> Result<()> {
     else {
         anyhow::bail!("No stash")
     };
-    let id = stashes.first().context("stash missing")?.id.clone();
+    let stash = stashes.first().context("stash missing")?;
+    assert!(stash.manual);
+    assert_eq!(
+        stash.message,
+        path.file_name().context("Missing name")?.to_string_lossy()
+    );
+    let id = stash.id.clone();
     fs::write(&path, "a\nb\nC\n")?;
     fixture.execute(
         Operation::Stash(StashAction::Apply {

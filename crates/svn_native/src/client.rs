@@ -504,6 +504,8 @@ unsafe extern "C" fn notified(baton: Pointer, notification: *const ffi::Notify, 
         action: notification.action,
         path,
         error,
+        changed: matches!(notification.content_state, 5..=7)
+            || matches!(notification.prop_state, 5..=7),
         conflict: notification.action == 39
             || notification.content_state == 7
             || notification.prop_state == 7,
@@ -603,7 +605,7 @@ unsafe extern "C" fn status_receiver(
             state: state_value,
             text: state(status.text_status),
             properties: state(status.prop_status),
-            conflicted: status.conflicted != 0,
+            conflict: (status.conflicted != 0).then_some(ConflictKind::Unknown),
             switched: status.switched != 0,
             external: status.external != 0 || state_value == State::External,
             copied: status.copied != 0,
@@ -618,6 +620,7 @@ unsafe extern "C" fn status_receiver(
             local_lock: lock(status.lock),
             remote_lock: lock(status.repos_lock),
             remote_checked: false,
+            invalid_local_lock: false,
             incoming: state(status.repos_node_status),
             stamp: None,
             omitted_children: None,
@@ -1121,13 +1124,16 @@ impl Client<'_> {
         }
         for entry in &mut batch.entries {
             entry.remote_checked = remote;
+            if limit.is_none() && entry.conflict.is_some() {
+                entry.conflict = Some(self.conflict_kind(&entry.path)?);
+            }
             // Status exposes the copied flag but not the origin. A directory
             // can be replaced by another copy without changing its status.
             if limit.is_none()
                 && entry.copied
                 && entry.state == State::Added
                 && entry.partner().is_none()
-                && !entry.conflicted
+                && entry.conflict.is_none()
                 && !entry.external
                 && !entry.switched
             {
@@ -1662,7 +1668,53 @@ impl Client<'_> {
         self.check_notifications()
     }
 
+    fn conflict_kind(&self, target: &Path) -> Result<ConflictKind> {
+        let runtime = self.runtime;
+        let pool = runtime.pool();
+        let path = runtime.path(target, pool.raw)?;
+        let mut conflict = null_mut();
+        let mut text = 0;
+        let mut properties = null();
+        let mut tree = 0;
+        runtime.check(unsafe {
+            (runtime.svn.svn_client_conflict_get)(
+                &mut conflict,
+                path,
+                self.context,
+                pool.raw,
+                pool.raw,
+            )
+        })?;
+        ensure!(
+            !conflict.is_null(),
+            "Missing conflict at {}",
+            target.display()
+        );
+        runtime.check(unsafe {
+            (runtime.svn.svn_client_conflict_get_conflicted)(
+                &mut text,
+                &mut properties,
+                &mut tree,
+                conflict,
+                pool.raw,
+                pool.raw,
+            )
+        })?;
+        let properties = unsafe { properties.as_ref() }.is_some_and(|array| array.count > 0);
+        Ok(match (text != 0, properties, tree != 0) {
+            (true, false, false) => ConflictKind::Text,
+            (false, true, false) => ConflictKind::Property,
+            (false, false, true) => ConflictKind::Tree,
+            (false, false, false) => ConflictKind::Unknown,
+            _ => ConflictKind::Multiple,
+        })
+    }
+
     pub fn resolve(&mut self, target: &Path, choice: Resolution) -> Result<()> {
+        ensure!(
+            choice == Resolution::Working || self.conflict_kind(target)? == ConflictKind::Text,
+            "Mine and Theirs require a text-only conflict. Refresh the working copy."
+        );
         let runtime = self.runtime;
         let pool = runtime.pool();
         let path = runtime.path(target, pool.raw)?;
@@ -1720,7 +1772,16 @@ impl Client<'_> {
                 pool.raw,
             )
         })?;
-        self.check_notifications()?;
+        if preview
+            || self
+                .hooks
+                .notifications
+                .borrow()
+                .iter()
+                .any(|event| event.error.is_some() && !event.skipped())
+        {
+            self.check_notifications()?;
+        }
         Ok(self.take_notifications())
     }
 

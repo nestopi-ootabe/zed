@@ -16,6 +16,15 @@ use std::{
 const STASH_LIMIT: usize = 512 * 1024 * 1024;
 const MANIFEST_LIMIT: usize = 64 * 1024 * 1024;
 
+#[derive(Debug)]
+struct BackupFailure;
+
+impl std::fmt::Display for BackupFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Could not save the stash")
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Record {
     item: StashItem,
@@ -44,9 +53,25 @@ impl Record {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StashPurpose {
+    Manual,
+    Automatic,
+    Recovery,
+}
+
+enum ManifestTarget<'a> {
+    Save(&'a Path),
+    Preview,
+    VerifyDiscard,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     version: u32,
+    // Old manifests do not distinguish manual stashes from recovery copies.
+    #[serde(default)]
+    manual: bool,
     repository_uuid: String,
     repository_url: String,
     message: String,
@@ -68,7 +93,7 @@ impl Manifest {
         })
     }
 
-    fn validate(&self, root: &Path) -> Result<()> {
+    fn validate_paths(&self, root: &Path) -> Result<()> {
         if self.version == 3 && self.move_digest.is_none() && !self.copy_sources.is_empty() {
             let records = self
                 .records
@@ -162,6 +187,14 @@ impl Manifest {
                 ),
                 "Unsupported stash record"
             );
+        }
+        Ok(())
+    }
+
+    fn validate(&self, root: &Path) -> Result<()> {
+        self.validate_paths(root)?;
+        for record in &self.records {
+            let path = &record.item.path;
             let content = (record.base.is_some(), record.local.is_some());
             let valid = match record.item.state {
                 state if self.copy_root(path).is_some() => {
@@ -197,6 +230,7 @@ impl Manifest {
             size += file?.metadata()?.len();
         }
         Ok(StashSummary {
+            manual: self.manual,
             id: directory
                 .file_name()
                 .context("No stash ID")?
@@ -394,7 +428,7 @@ fn recover_replacement(client: &mut Client<'_>, path: &Path, record: &Record) ->
         current.versioned
             && !current.external
             && !current.switched
-            && !current.conflicted
+            && current.conflict.is_none()
             && !current.copied
             && !current.directory
             && current.partner().is_none()
@@ -496,18 +530,44 @@ impl WorkingCopy<'_> {
         &mut self,
         entries: &[Entry],
         message: String,
-        backup: bool,
+        purpose: StashPurpose,
         move_digest: Option<[u8; 32]>,
         copy_sources: BTreeMap<PathBuf, StashCopy>,
     ) -> Result<(PathBuf, Manifest)> {
         ensure!(!entries.is_empty(), "No changes selected");
         let pending = tempfile::tempdir_in(self.stash_directory()?)?;
+        let manifest = self.collect_manifest(
+            entries,
+            message,
+            purpose,
+            move_digest,
+            copy_sources,
+            ManifestTarget::Save(pending.path()),
+        )?;
+        self.install_stash(pending, &manifest)
+    }
+
+    fn collect_manifest(
+        &mut self,
+        entries: &[Entry],
+        message: String,
+        purpose: StashPurpose,
+        move_digest: Option<[u8; 32]>,
+        copy_sources: BTreeMap<PathBuf, StashCopy>,
+        target: ManifestTarget<'_>,
+    ) -> Result<Manifest> {
+        let backup = purpose == StashPurpose::Recovery;
+        let preview = matches!(target, ManifestTarget::Preview);
+        let storage = match target {
+            ManifestTarget::Save(path) => Some(path),
+            ManifestTarget::Preview | ManifestTarget::VerifyDiscard => None,
+        };
         let mut records = Vec::new();
         for entry in entries {
             self.client.check_cancelled()?;
             let path = self.target(&entry.path)?;
             ensure!(
-                !entry.external && !entry.switched && (backup || !entry.conflicted),
+                !entry.external && !entry.switched && (backup || entry.conflict.is_none()),
                 "Cannot stash conflicted, switched or external items"
             );
             let relative = relative_path(&self.root, &path)?;
@@ -542,10 +602,12 @@ impl WorkingCopy<'_> {
             let has_local = !matches!(state, State::Deleted | State::Missing);
             // Unedited copied assets need no in-memory merge. Keep a full
             // offline blob even for files above the merge size limit.
-            let pristine = if copied && !entry.directory {
+            let pristine = if (storage.is_some() || preview) && copied && !entry.directory {
                 let digest = hash_base(&mut self.client, &path)?;
                 if hash_file(&path)? == digest {
-                    copy_blob(&path, pending.path(), &digest)?;
+                    if let Some(storage) = storage {
+                        copy_blob(&path, storage, &digest)?;
+                    }
                     Some(digest)
                 } else {
                     None
@@ -553,11 +615,39 @@ impl WorkingCopy<'_> {
             } else {
                 None
             };
+            if preview && pristine.is_none() && has_local && !entry.directory {
+                ensure!(
+                    fs::metadata(&path)?.len() <= STASH_LIMIT as u64,
+                    "File exceeds the stash limit (512 MiB): {}",
+                    path.display()
+                );
+            }
             let base = if pristine.is_some() {
                 pristine.clone()
-            } else if has_base && !entry.directory {
+            } else if preview && has_base && !entry.directory {
+                let mut length = 0usize;
+                let mut digest = Sha256::new();
+                self.client
+                    .cat_chunks(text(&path)?, Revision::Base, |data| {
+                        length = length.saturating_add(data.len());
+                        digest.update(data);
+                        length <= STASH_LIMIT
+                    })
+                    .with_context(|| {
+                        format!("Cannot back up BASE (512 MiB limit): {}", path.display())
+                    })?;
+                ensure!(
+                    length <= STASH_LIMIT,
+                    "BASE exceeds the stash limit (512 MiB): {}",
+                    path.display()
+                );
+                Some(format!("{:x}", digest.finalize()))
+            } else if let Some(storage) = storage
+                && has_base
+                && !entry.directory
+            {
                 Some(put(
-                    pending.path(),
+                    storage,
                     &self.client.cat(text(&path)?, Revision::Base, STASH_LIMIT)?,
                 )?)
             } else {
@@ -566,15 +656,19 @@ impl WorkingCopy<'_> {
             let local = if pristine.is_some() {
                 pristine
             } else if has_local && !entry.directory {
-                Some(put(pending.path(), &read(&path, STASH_LIMIT)?)?)
+                Some(match storage {
+                    Some(storage) => put(storage, &read(&path, STASH_LIMIT)?)?,
+                    None => hash_file(&path)?,
+                })
             } else {
                 None
             };
-            let original = if has_base {
-                self.client.properties(text(&path)?, Revision::Base)?
-            } else {
-                Properties::new()
-            };
+            let original =
+                if has_base && (storage.is_some() || preview || entry.state == State::Missing) {
+                    self.client.properties(text(&path)?, Revision::Base)?
+                } else {
+                    Properties::new()
+                };
             if entry.state == State::Missing {
                 ensure!(
                     !entry.properties.changed()
@@ -611,6 +705,7 @@ impl WorkingCopy<'_> {
             });
         }
         let manifest = Manifest {
+            manual: purpose == StashPurpose::Manual,
             version: if !copy_sources.is_empty() {
                 3
             } else if move_digest.is_some() {
@@ -627,12 +722,18 @@ impl WorkingCopy<'_> {
             created: now_millis(),
             records,
         };
-        self.install_stash(pending, &manifest)
+        Ok(manifest)
     }
 
     pub fn backup_files(&mut self, entries: &[Entry], message: &str) -> Result<()> {
         if !entries.is_empty() {
-            self.save_entries(entries, message.into(), true, None, BTreeMap::new())?;
+            self.save_entries(
+                entries,
+                message.into(),
+                StashPurpose::Recovery,
+                None,
+                BTreeMap::new(),
+            )?;
         }
         Ok(())
     }
@@ -649,8 +750,13 @@ impl WorkingCopy<'_> {
                 .all(|entry| !entry.copied && !entry.directory && entry.partner().is_none()),
             "Cannot unstage a copied replacement or replaced directory safely"
         );
-        let (directory, mut manifest) =
-            self.save_entries(entries, message.into(), false, None, BTreeMap::new())?;
+        let (directory, mut manifest) = self.save_entries(
+            entries,
+            message.into(),
+            StashPurpose::Automatic,
+            None,
+            BTreeMap::new(),
+        )?;
         self.verify_selection(entries)?;
         self.capture_replacement_bases(&directory, &mut manifest, entries)
             .with_context(|| {
@@ -687,7 +793,7 @@ impl WorkingCopy<'_> {
                     && !entry.external
                     && !entry.switched
                     && !entry.sparse
-                    && !entry.conflicted
+                    && entry.conflict.is_none()
                     && !entry.properties.changed()
                     && if root_move {
                         entry.state == State::Added && entry.moved_from.as_deref() == Some(source)
@@ -711,13 +817,12 @@ impl WorkingCopy<'_> {
         Ok(digest.finalize().into())
     }
 
-    fn stash_clean_move(
+    fn prepare_clean_move(
         &mut self,
         selection: &[Entry],
         destination: &Entry,
-        message: String,
         unlock: bool,
-    ) -> Result<StashSummary> {
+    ) -> Result<([Entry; 2], [u8; 32])> {
         let original = destination
             .moved_from
             .as_ref()
@@ -729,7 +834,7 @@ impl WorkingCopy<'_> {
         ensure!(
             source.state == State::Deleted
                 && source.moved_to.as_ref() == Some(&destination.path)
-                && !source.conflicted
+                && source.conflict.is_none()
                 && !source.copied
                 && selection.iter().all(|entry| entry.path == destination.path
                     || (entry.state == State::Deleted && entry.path.starts_with(original))),
@@ -749,15 +854,29 @@ impl WorkingCopy<'_> {
         );
         let entries = [source.clone(), destination.clone()];
         let digest = self.clean_move_digest(&source_path, &target)?;
-        let (directory, manifest) =
-            self.save_entries(&entries, message, false, Some(digest), BTreeMap::new())?;
+        Ok((entries, digest))
+    }
+
+    fn stash_clean_move(
+        &mut self,
+        selection: &[Entry],
+        destination: &Entry,
+        message: String,
+        unlock: bool,
+        purpose: StashPurpose,
+    ) -> Result<StashSummary> {
+        let (entries, digest) = self.prepare_clean_move(selection, destination, unlock)?;
+        let [source, destination] = &entries;
+        let (directory, manifest) = self
+            .save_entries(&entries, message, purpose, Some(digest), BTreeMap::new())
+            .context(BackupFailure)?;
         let summary = manifest.summary(&directory)?;
         self.verify_selection(&entries)?;
         self.client.check_cancelled()?;
         // Reversing the original move cancels its scheduling without deleting a
         // directory or replacing the working files with pristine SVN copies.
         self.client
-            .rename(&target, &source_path, false)
+            .rename(&destination.path, &source.path, false)
             .with_context(|| {
                 format!("Stash {} saved. Review the working copy move.", summary.id)
             })?;
@@ -798,7 +917,7 @@ impl WorkingCopy<'_> {
             self.local_entry(parent)?
                 .is_some_and(|entry| entry.versioned
                     && entry.directory
-                    && !entry.conflicted
+                    && entry.conflict.is_none()
                     && !entry.copied
                     && matches!(entry.state, State::Normal | State::Modified)),
             "Restore a clean destination folder first"
@@ -877,7 +996,7 @@ impl WorkingCopy<'_> {
                         && entry.copied
                         && !entry.external
                         && !entry.switched
-                        && !entry.conflicted
+                        && entry.conflict.is_none()
                         && !entry.sparse
                         && matches!(entry.state, State::Normal | State::Modified)
                         && entry.partner().is_none(),
@@ -896,24 +1015,193 @@ impl WorkingCopy<'_> {
                 }
             }
         }
+        children.sort_by(|left, right| left.path.cmp(&right.path));
         entries.extend(children);
         Ok(sources)
     }
 
-    pub fn create_stash(
+    pub fn discard_changes(
         &mut self,
-        selection: &[Entry],
-        message: String,
+        selection: Vec<Entry>,
         unlock: bool,
-    ) -> Result<StashSummary> {
-        if let Some(destination) = selection.iter().find(|entry| {
+        confirmed: Option<String>,
+    ) -> Result<Reply> {
+        let failure = if confirmed.is_none() {
+            match self.create_stash(
+                &selection,
+                "Backup before discard".into(),
+                unlock,
+                StashPurpose::Automatic,
+            ) {
+                Ok(stash) => {
+                    return Ok(Reply::Completed(format!(
+                        "Changes discarded. Backup saved as {}",
+                        stash.id
+                    )));
+                }
+                Err(error) if error.is::<BackupFailure>() => Some(format!("{error:#}")),
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        self.client.check_cancelled()?;
+        self.verify_selection(&selection)?;
+        let (entries, manifest, clean_move) =
+            if let Some(destination) = Self::clean_move_destination(&selection) {
+                let (entries, digest) = self.prepare_clean_move(&selection, destination, unlock)?;
+                (entries.to_vec(), None, Some(digest))
+            } else {
+                let (entries, sources) = self.prepare_discard(&selection, unlock)?;
+                let mut manifest = self
+                    .collect_manifest(
+                        &entries,
+                        String::new(),
+                        StashPurpose::Automatic,
+                        None,
+                        sources,
+                        ManifestTarget::VerifyDiscard,
+                    )
+                    .with_context(|| {
+                        failure
+                            .clone()
+                            .unwrap_or_else(|| "Could not verify discard targets".into())
+                    })?;
+                manifest.validate_paths(&self.root)?;
+                // The confirmation covers working content and properties, independent of creation time.
+                manifest.created = 0;
+                (entries, Some(manifest), None)
+            };
+        self.verify_selection(&entries)?;
+        let fingerprint = hash(&serde_json::to_vec(&(
+            &self.root,
+            &self.info.repository_uuid,
+            &self.info.url,
+            unlock,
+            &entries,
+            &manifest,
+            clean_move,
+        ))?);
+        self.client.check_cancelled()?;
+        if let Some(error) = failure {
+            return Ok(Reply::DiscardBackupFailed {
+                error,
+                selection,
+                fingerprint,
+            });
+        }
+        ensure!(
+            confirmed.as_ref() == Some(&fingerprint),
+            "Changes no longer match the discard confirmation. Refresh and review them again."
+        );
+        if let Some(manifest) = manifest {
+            self.discard_saved(None, &manifest, &entries, unlock)?;
+        } else if let [source, destination] = entries.as_slice() {
+            self.client.rename(&destination.path, &source.path, false)?;
+        } else {
+            bail!("Missing move targets");
+        }
+        Ok(Reply::Completed(
+            "Changes discarded without a backup stash.".into(),
+        ))
+    }
+
+    fn clean_move_destination(selection: &[Entry]) -> Option<&Entry> {
+        selection.iter().find(|entry| {
             entry
                 .moved_from
                 .as_deref()
                 .is_some_and(|source| entry.directory || path_key(source) == path_key(&entry.path))
-        }) {
-            return self.stash_clean_move(selection, destination, message, unlock);
+        })
+    }
+
+    pub(crate) fn update_fingerprint(
+        &mut self,
+        entries: &[Entry],
+        number: i32,
+    ) -> Result<[u8; 32]> {
+        let mut digest = Sha256::new();
+        bincode::serialize_into(
+            &mut digest,
+            &(
+                &self.root,
+                &self.info.repository_uuid,
+                &self.info.url,
+                self.info.revision,
+                number,
+                entries,
+            ),
+        )?;
+        if !entries.is_empty() {
+            if let Some(destination) = Self::clean_move_destination(entries) {
+                let (_, contents) = self.prepare_clean_move(entries, destination, false)?;
+                digest.update(contents);
+            } else {
+                let (targets, sources) = self.prepare_discard(entries, false)?;
+                let mut manifest = self.collect_manifest(
+                    &targets,
+                    String::new(),
+                    StashPurpose::Automatic,
+                    None,
+                    sources,
+                    ManifestTarget::Preview,
+                )?;
+                manifest.validate_paths(&self.root)?;
+                manifest.created = 0;
+                digest.update(serde_json::to_vec(&manifest)?);
+            }
         }
+        Ok(digest.finalize().into())
+    }
+
+    fn validate_stash(&mut self, entries: &[Entry]) -> Result<()> {
+        if let Some(destination) = Self::clean_move_destination(entries) {
+            self.prepare_clean_move(entries, destination, false)?;
+        } else {
+            let (targets, sources) = self.prepare_discard(entries, false)?;
+            let manifest = self.collect_manifest(
+                &targets,
+                String::new(),
+                StashPurpose::Manual,
+                None,
+                sources,
+                ManifestTarget::Preview,
+            )?;
+            manifest.validate_paths(&self.root)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn create_stash(
+        &mut self,
+        selection: &[Entry],
+        message: String,
+        unlock: bool,
+        purpose: StashPurpose,
+    ) -> Result<StashSummary> {
+        if let Some(destination) = Self::clean_move_destination(selection) {
+            return self.stash_clean_move(selection, destination, message, unlock, purpose);
+        }
+        let (mut entries, copy_sources) = self.prepare_discard(selection, unlock)?;
+        let (directory, mut manifest) = self
+            .save_entries(&entries, message, purpose, None, copy_sources)
+            .context(BackupFailure)?;
+        let summary = manifest.summary(&directory)?;
+        self.verify_selection(&entries)?;
+        if entries.iter().any(|entry| entry.state == State::Replaced) {
+            self.capture_replacement_bases(&directory, &mut manifest, &mut entries)
+                .with_context(|| format!("Stash {} saved. The replacement files remain on disk. Review their SVN scheduling.", summary.id))?;
+        }
+        self.discard_saved(Some(&directory), &manifest, &entries, unlock)
+            .with_context(|| format!("Stash {} saved. Some changes may remain", summary.id))?;
+        manifest.summary(&directory)
+    }
+
+    fn prepare_discard(
+        &mut self,
+        selection: &[Entry],
+        unlock: bool,
+    ) -> Result<(Vec<Entry>, BTreeMap<PathBuf, StashCopy>)> {
         self.check_group(selection)?;
         let mut entries = selection.to_vec();
         let copy_sources = self.expand_copies(&mut entries)?;
@@ -969,17 +1257,7 @@ impl WorkingCopy<'_> {
                 entry.remote_lock = current.remote_lock.clone();
             }
         }
-        let (directory, mut manifest) =
-            self.save_entries(&entries, message, false, None, copy_sources)?;
-        let summary = manifest.summary(&directory)?;
-        self.verify_selection(&entries)?;
-        if entries.iter().any(|entry| entry.state == State::Replaced) {
-            self.capture_replacement_bases(&directory, &mut manifest, &mut entries)
-                .with_context(|| format!("Stash {} saved. The replacement files remain on disk. Review their SVN scheduling.", summary.id))?;
-        }
-        self.discard_saved(&directory, &manifest, &entries, unlock)
-            .with_context(|| format!("Stash {} saved. Some changes may remain", summary.id))?;
-        manifest.summary(&directory)
+        Ok((entries, copy_sources))
     }
 
     fn capture_replacement_bases(
@@ -1071,7 +1349,7 @@ impl WorkingCopy<'_> {
 
     fn discard_saved(
         &mut self,
-        directory: &Path,
+        directory: Option<&Path>,
         manifest: &Manifest,
         entries: &[Entry],
         unlock: bool,
@@ -1129,7 +1407,7 @@ impl WorkingCopy<'_> {
                         && current.partner().is_none()
                         && !current.external
                         && !current.switched
-                        && !current.conflicted,
+                        && current.conflict.is_none(),
                     "Scheduling changed at {}",
                     current.path.display()
                 );
@@ -1233,13 +1511,11 @@ impl WorkingCopy<'_> {
                     fs::remove_dir(path)?;
                 }
             } else {
-                let saved = blob(directory, record.local.as_ref(), STASH_LIMIT)?
-                    .context("Missing stash copy")?;
-                ensure!(
-                    read(&path, STASH_LIMIT)? == saved,
-                    "{} changed",
-                    path.display()
-                );
+                let digest = record.local.as_ref().context("Missing file fingerprint")?;
+                if let Some(directory) = directory {
+                    record.verify(directory)?;
+                }
+                ensure!(hash_file(&path)? == *digest, "{} changed", path.display());
                 trash::delete(path)?;
             }
         }
@@ -1279,7 +1555,7 @@ impl WorkingCopy<'_> {
                     && !entry.external
                     && !entry.switched
                     && (!entry.sparse || entry.state == State::Deleted)
-                    && !entry.conflicted
+                    && entry.conflict.is_none()
                     && !entry.properties.changed()
                     && expected == Some(&entry.state),
                 "Cannot remove the folder. Review {} first.",
@@ -1319,7 +1595,7 @@ impl WorkingCopy<'_> {
                 verify_absent(&path)?;
                 ensure!(
                     self.local_entry(&path)?
-                        .is_none_or(|entry| !entry.versioned && !entry.conflicted),
+                        .is_none_or(|entry| !entry.versioned && entry.conflict.is_none()),
                     "Destination already scheduled"
                 );
                 let url = repository_url(&self.info.repository_root, &source.repository_path)?;
@@ -1333,7 +1609,9 @@ impl WorkingCopy<'_> {
         }
         let original_state = self.local_entry(&path)?.unwrap_or_default();
         ensure!(
-            !original_state.external && !original_state.switched && !original_state.conflicted,
+            !original_state.external
+                && !original_state.switched
+                && original_state.conflict.is_none(),
             "Unsafe status"
         );
         let exists = path.try_exists()?;
@@ -1509,6 +1787,30 @@ impl WorkingCopy<'_> {
             "Select valid stash entries"
         );
         if !paths.is_empty() {
+            let deleting = selected
+                .iter()
+                .filter(|record| {
+                    record.item.directory
+                        && matches!(record.item.state, State::Deleted | State::Missing)
+                })
+                .map(|record| record.item.path.as_path())
+                .collect::<BTreeSet<_>>();
+            if !deleting.is_empty() {
+                for record in &manifest.records {
+                    if !requested.contains(&record.item.path) {
+                        ensure!(
+                            !record
+                                .item
+                                .path
+                                .ancestors()
+                                .skip(1)
+                                .any(|parent| deleting.contains(parent)),
+                            "Select all children before removing a folder, including {}",
+                            record.item.path.display()
+                        );
+                    }
+                }
+            }
             let folders = manifest
                 .records
                 .iter()
@@ -1685,7 +1987,10 @@ impl WorkingCopy<'_> {
             );
         }
         self.client.check_cancelled()?;
-        if remove_after && (paths.is_empty() || paths.len() == manifest.records.len()) {
+        if manifest.manual
+            && remove_after
+            && (paths.is_empty() || paths.len() == manifest.records.len())
+        {
             trash::delete(&directory)?;
         }
         Ok(format!("Applied {} stashed items", selected.len()))
@@ -1705,7 +2010,7 @@ impl WorkingCopy<'_> {
         let destination_entry = self.local_entry(&destination)?;
         ensure!(
             source_entry.versioned
-                && !source_entry.conflicted
+                && source_entry.conflict.is_none()
                 && !source_entry.copied
                 && !source_entry.external
                 && !source_entry.switched,
@@ -1720,7 +2025,7 @@ impl WorkingCopy<'_> {
                         .is_some_and(|entry| entry.state == State::Added
                             && entry.versioned
                             && !entry.switched
-                            && !entry.conflicted
+                            && entry.conflict.is_none()
                             && !entry.external
                             && entry.moved_from.as_ref() == Some(&source)),
                 "Move scheduling changed"
@@ -1820,6 +2125,23 @@ impl WorkingCopy<'_> {
     }
 
     pub fn stash_action(&mut self, action: StashAction, selection: &[Entry]) -> Result<Reply> {
+        if matches!(action, StashAction::Create { .. } | StashAction::Preview) {
+            let mut parents = BTreeSet::new();
+            for entry in selection {
+                for parent in entry.path.ancestors().skip(1) {
+                    if !parent.starts_with(&self.root) || !parents.insert(parent) {
+                        break;
+                    }
+                    self.client.check_cancelled()?;
+                    ensure!(
+                        self.local_entry(parent)?
+                            .is_none_or(|item| item.conflict.is_none()),
+                        "Resolve the conflict at {} before stashing its children",
+                        parent.display()
+                    );
+                }
+            }
+        }
         let message = match action {
             StashAction::List => {
                 let mut result = Vec::new();
@@ -1856,8 +2178,31 @@ impl WorkingCopy<'_> {
                     warnings,
                 });
             }
+            StashAction::Preview => {
+                self.validate_stash(selection)?;
+                return Ok(Reply::StashReady);
+            }
             StashAction::Create { message, unlock } => {
-                let stored = self.create_stash(selection, message, unlock)?;
+                let message = if message.trim().is_empty() {
+                    let first = selection
+                        .iter()
+                        .find(|entry| !entry.directory)
+                        .or_else(|| selection.first())
+                        .context("No changes selected")?;
+                    let name = first
+                        .path
+                        .file_name()
+                        .unwrap_or(first.path.as_os_str())
+                        .to_string_lossy();
+                    if selection.len() == 1 {
+                        name.into_owned()
+                    } else {
+                        format!("{name} + {} more", selection.len() - 1)
+                    }
+                } else {
+                    message
+                };
+                let stored = self.create_stash(selection, message, unlock, StashPurpose::Manual)?;
                 format!("Saved {} items in {}", stored.items.len(), stored.message)
             }
             StashAction::Apply {
@@ -2005,6 +2350,7 @@ impl WorkingCopy<'_> {
         }
         Ok(Manifest {
             version: 1,
+            manual: false,
             move_digest: None,
             copy_sources: BTreeMap::new(),
             repository_uuid: self.info.repository_uuid.clone(),

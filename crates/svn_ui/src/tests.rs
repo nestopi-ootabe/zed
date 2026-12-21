@@ -18,7 +18,37 @@ pub(super) fn response(request: &svn::Request) -> Result<Reply> {
         }),
         Operation::WriteGlobalIgnores { .. } => Ok(Reply::Completed("Saved".into())),
         Operation::Update { .. } => Ok(Reply::Completed("Updated".into())),
+        Operation::PreviewUpdate { revision } => Ok(Reply::UpdatePreview {
+            revision: *revision,
+            changes: 1,
+            fingerprint: [0; 32],
+        }),
+        Operation::Revert { .. } => Ok(Reply::DiscardBackupFailed {
+            error: "Stash storage unavailable".into(),
+            selection: request.selection.clone(),
+            fingerprint: "reviewed".into(),
+        }),
+        Operation::DiscardWithoutBackup { .. } => Ok(Reply::Completed("Discarded".into())),
         Operation::Unlock(_) => Ok(Reply::Completed("Unlocked".into())),
+        Operation::Inspect { path, remote: true } if request.root.ends_with("locks") => {
+            let mut status = request.clone();
+            status.operation = Operation::Status(svn::StatusOptions {
+                remote: true,
+                ..Default::default()
+            });
+            let Reply::Status(snapshot) = response(&status)? else {
+                anyhow::bail!("Missing inspection status")
+            };
+            let entry = snapshot
+                .entries
+                .into_iter()
+                .find(|entry| entry.path == *path)
+                .context("Missing lock")?;
+            Ok(Reply::Inspect {
+                entry,
+                properties: Default::default(),
+            })
+        }
         Operation::LockTargets { .. } => {
             let mut status = request.clone();
             status.operation = Operation::Status(svn::StatusOptions {
@@ -34,16 +64,26 @@ pub(super) fn response(request: &svn::Request) -> Result<Reply> {
             Ok(Reply::LockTargets(snapshot.entries))
         }
         Operation::RenameCandidates { staging: true } => {
+            let exact = request
+                .selection
+                .iter()
+                .any(|entry| entry.stamp == Some((3, 1)));
             Ok(Reply::Candidates(vec![svn::RenamePair {
                 source: request.root.join("old.txt"),
                 destination: request.root.join("new.txt"),
                 source_hash: [0; 32],
-                destination_hash: [0; 32],
+                destination_hash: [u8::from(!exact); 32],
                 similarity: 100,
+                recommended: exact,
+                source_properties: [0; 32],
+                destination_properties: [0; 32],
             }]))
         }
-        Operation::Stage { .. } => Ok(Reply::Completed("Scheduled".into())),
+        Operation::Stage { .. } | Operation::StageExactMoves { .. } => {
+            Ok(Reply::Completed("Scheduled".into()))
+        }
         Operation::Unstage => Ok(Reply::Completed("Unstaged".into())),
+        Operation::Commit(_) => Ok(Reply::Completed("Committed".into())),
         Operation::Status(options) => {
             let entry = Entry {
                 path: request.root.join("changed.txt"),
@@ -81,8 +121,8 @@ pub(super) fn response(request: &svn::Request) -> Result<Reply> {
                     ..Default::default()
                 },
                 entries,
-                checked_millis: options.remote.then_some(1),
-                incoming: false,
+                checked_millis: options.remote.then(svn::now_millis),
+                incoming: options.remote && request.root.ends_with("incoming"),
             }))
         }
         Operation::Log { path, start, limit } => {
@@ -108,12 +148,37 @@ pub(super) fn response(request: &svn::Request) -> Result<Reply> {
                         author: "lee".into(),
                         date: "2026-03-12".into(),
                         message: "Subject\n\nDetails".into(),
-                        paths: vec![],
+                        paths: vec![svn::LogPath {
+                            path: format!("/src/file-{revision}.rs"),
+                            action: 'M',
+                            directory: false,
+                            copy_from: None,
+                        }],
                     })
                     .collect(),
             })
         }
         Operation::Base { .. } => Ok(Reply::Base(Some("Original\n".into()))),
+        Operation::Diff { comparison, .. } if request.root.ends_with("folder-preview") => {
+            let (path, before_label, after_label) = match comparison {
+                svn::Comparison::Working(path) => (path.clone(), "BASE", "Working copy"),
+                svn::Comparison::Historical { path, .. } if path.directory => (
+                    request.root.join(path.path.trim_start_matches('/')),
+                    "r2",
+                    "r3",
+                ),
+                _ => anyhow::bail!("Unexpected folder comparison"),
+            };
+            Ok(Reply::Diff(svn::Diff {
+                path,
+                before_label: before_label.into(),
+                after_label: after_label.into(),
+                old_properties: [("svn:ignore".into(), b"*.sln\nSaved\n".to_vec())].into(),
+                new_properties: [("svn:ignore".into(), b"*.sln\nBinaries\nSaved\n".to_vec())]
+                    .into(),
+                ..Default::default()
+            }))
+        }
         Operation::Diff {
             comparison: svn::Comparison::Working(path),
             ..
@@ -137,8 +202,42 @@ pub(super) fn response(request: &svn::Request) -> Result<Reply> {
             restore: expected.clone(),
         }),
         Operation::UndoHunk { .. } => Ok(Reply::Completed("Undo".into())),
+        Operation::Stash(svn::StashAction::Create { .. }) => Ok(Reply::Completed("Saved".into())),
+        Operation::Stash(svn::StashAction::Apply { paths, .. })
+            if paths.iter().any(|path| path.ends_with("old/a")) =>
+        {
+            anyhow::bail!("Cannot apply old/a")
+        }
+        Operation::Stash(svn::StashAction::Apply { .. }) => Ok(Reply::Completed("Applied".into())),
         Operation::Stash(svn::StashAction::List) => Ok(Reply::Stashes {
-            stashes: Vec::new(),
+            stashes: if request.root.ends_with("stash-browser") {
+                [
+                    ("manual", true, "Manual\nsecond line"),
+                    ("automatic", false, "Backup"),
+                ]
+                .into_iter()
+                .map(|(id, manual, message)| svn::StashSummary {
+                    id: id.into(),
+                    manual,
+                    message: message.into(),
+                    created_millis: 10,
+                    revision: 3,
+                    items: ["old", "old/a", "old/b"]
+                        .into_iter()
+                        .map(|path| svn::StashItem {
+                            path: path.into(),
+                            directory: path == "old",
+                            state: State::Deleted,
+                        })
+                        .collect(),
+                    move_partners: Default::default(),
+                    copy_sources: Default::default(),
+                    size: 20,
+                })
+                .collect()
+            } else {
+                Vec::new()
+            },
             warnings: Vec::new(),
         }),
         _ => anyhow::bail!("Unexpected test operation"),
@@ -435,11 +534,17 @@ async fn exercise_project_trust(cx: &mut TestAppContext) -> Result<()> {
 
 #[gpui::test]
 async fn restrict_parent_until_every_sibling_and_parent_are_trusted(cx: &mut TestAppContext) {
-    let result = exercise_subfolder_trust(cx).await;
+    let result = exercise_subfolder_trust(cx, true).await;
     assert!(result.is_ok(), "{result:?}");
 }
 
-async fn exercise_subfolder_trust(cx: &mut TestAppContext) -> Result<()> {
+#[gpui::test]
+async fn temporary_parent_permission_expires_on_restart(cx: &mut TestAppContext) {
+    let result = exercise_subfolder_trust(cx, false).await;
+    assert!(result.is_ok(), "{result:?}");
+}
+
+async fn exercise_subfolder_trust(cx: &mut TestAppContext, remember: bool) -> Result<()> {
     use project::trusted_worktrees::PathTrust;
     init_test(cx);
     cx.update(|cx| {
@@ -470,7 +575,7 @@ async fn exercise_subfolder_trust(cx: &mut TestAppContext) -> Result<()> {
             .collect::<Vec<_>>()
     });
     assert_eq!(ids.len(), 2);
-    for id in ids {
+    for (index, id) in ids.into_iter().enumerate() {
         cx.update(|_, cx| {
             let store = project.read(cx).worktree_store();
             let trust = TrustedWorktrees::try_get_global(cx).context("Missing trust store")?;
@@ -481,22 +586,518 @@ async fn exercise_subfolder_trust(cx: &mut TestAppContext) -> Result<()> {
         })?;
         cx.run_until_parked();
         workspace.read_with(cx, |workspace, cx| {
-            assert!(workspace.panel::<SvnPanel>(cx).is_none());
+            let panel = workspace.panel::<SvnPanel>(cx);
+            assert_eq!(panel.is_some(), index == 1);
+            assert!(panel.is_none_or(|panel| panel.read(cx).current_browser().is_none()));
             assert!(cx.global::<Registry>().test_requests.is_empty());
         });
     }
     cx.dispatch_action(DetectWorkingCopy);
     cx.run_until_parked();
     assert!(cx.has_pending_prompt());
-    cx.simulate_prompt_answer("Enable for This Workspace");
+    cx.simulate_prompt_answer(if remember {
+        "Remember for This Workspace"
+    } else {
+        "Enable for This Workspace"
+    });
     cx.run_until_parked();
     workspace.read_with(cx, |workspace, cx| {
-        assert!(workspace.panel::<SvnPanel>(cx).is_some());
+        assert!(
+            workspace
+                .panel::<SvnPanel>(cx)
+                .is_some_and(|panel| panel.read(cx).current_browser().is_some())
+        );
         assert!(
             cx.global::<Registry>()
                 .test_requests
                 .iter()
                 .all(|request| request.root == root)
+        );
+    });
+    let app_state = workspace.read_with(cx, |workspace, _| workspace.app_state().clone());
+    let reopened = cx.update(|window, cx| {
+        cx.new(|cx| Workspace::new(None, project.clone(), app_state.clone(), window, cx))
+    });
+    cx.run_until_parked();
+    reopened.read_with(cx, |workspace, cx| {
+        assert_eq!(
+            workspace
+                .panel::<SvnPanel>(cx)
+                .is_some_and(|panel| panel.read(cx).current_browser().is_some()),
+            remember
+        );
+    });
+    assert!(!cx.has_pending_prompt());
+    if !remember {
+        return Ok(());
+    }
+    cx.dispatch_action(ForgetWorkingCopies);
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        assert!(
+            workspace
+                .panel::<SvnPanel>(cx)
+                .is_some_and(|panel| panel.read(cx).current_browser().is_none())
+        );
+    });
+    let forgotten = cx.update(|window, cx| {
+        cx.new(|cx| Workspace::new(None, project.clone(), app_state.clone(), window, cx))
+    });
+    cx.run_until_parked();
+    forgotten.read_with(cx, |workspace, cx| {
+        assert!(
+            workspace
+                .panel::<SvnPanel>(cx)
+                .is_some_and(|panel| panel.read(cx).current_browser().is_none())
+        );
+    });
+    Ok(())
+}
+
+#[gpui::test]
+async fn visible_panel_checks_for_incoming_revisions(cx: &mut TestAppContext) {
+    let result = exercise_incoming(cx).await;
+    assert!(result.is_ok(), "{result:?}");
+}
+
+async fn exercise_incoming(cx: &mut TestAppContext) -> Result<()> {
+    init_test(cx);
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("incoming");
+    create_wc(&root)?;
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(&root, json!({})).await;
+    let project = Project::test(fs, [root.as_path()], cx).await;
+    let (multi, cx) = cx.add_window_view(|window, cx| {
+        window.activate_window();
+        MultiWorkspace::test_new(project, window, cx)
+    });
+    cx.run_until_parked();
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    let browser = workspace
+        .read_with(cx, |workspace, cx| {
+            workspace.panel::<SvnPanel>(cx)?.read(cx).current_browser()
+        })
+        .context("Missing browser")?;
+    let advance = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+    };
+    let incoming = |cx: &mut VisualTestContext| {
+        browser.read_with(cx, |browser, cx| {
+            browser.repository.read(cx).snapshot.incoming
+        })
+    };
+    advance(cx);
+    assert!(!incoming(cx));
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.open_panel::<SvnPanel>(window, cx)
+    });
+    advance(cx);
+    assert!(incoming(cx));
+    browser.update_in(cx, |browser, window, cx| browser.refresh(false, window, cx));
+    cx.run_until_parked();
+    assert!(incoming(cx));
+    browser.update_in(cx, |browser, window, cx| {
+        browser
+            .repository
+            .update(cx, |repo, _| repo.snapshot.incoming = false);
+        browser.refresh_page(window, cx);
+    });
+    cx.run_until_parked();
+    assert!(incoming(cx));
+    let expire_check = |cx: &mut VisualTestContext| {
+        browser.update(cx, |browser, cx| {
+            browser.repository.update(cx, |repo, _| {
+                repo.last_remote = None;
+                repo.snapshot.checked_millis = None;
+                repo.snapshot.incoming = false;
+            });
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(301));
+        cx.run_until_parked();
+    };
+    expire_check(cx);
+    assert!(incoming(cx));
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.close_panel::<SvnPanel>(window, cx)
+    });
+    cx.run_until_parked();
+    expire_check(cx);
+    assert!(!incoming(cx));
+    browser.update(cx, |browser, cx| {
+        browser.repository.update(cx, |repo, _| {
+            repo.last_remote = Some(svn::now_millis());
+            repo.snapshot.checked_millis = Some(0);
+        });
+    });
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.open_panel::<SvnPanel>(window, cx)
+    });
+    cx.run_until_parked();
+    assert!(incoming(cx));
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.close_panel::<SvnPanel>(window, cx)
+    });
+    cx.run_until_parked();
+    expire_check(cx);
+    browser.update(cx, |browser, _| {
+        browser.settings.auto_check_incoming = Some(false)
+    });
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.open_panel::<SvnPanel>(window, cx)
+    });
+    advance(cx);
+    assert!(!incoming(cx));
+    browser.update_in(cx, |browser, window, cx| browser.refresh_page(window, cx));
+    cx.run_until_parked();
+    assert!(incoming(cx));
+    Ok(())
+}
+
+#[gpui::test]
+async fn discard_backup_warning_requires_explicit_confirmation(cx: &mut TestAppContext) {
+    let result = exercise_discard_warning(cx).await;
+    assert!(result.is_ok(), "{result:?}");
+}
+
+async fn exercise_discard_warning(cx: &mut TestAppContext) -> Result<()> {
+    init_test(cx);
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("discard");
+    create_wc(&root)?;
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(&root, json!({"changed.txt":"edited"})).await;
+    let project = Project::test(fs, [root.as_path()], cx).await;
+    let (multi, cx) = cx.add_window_view(|window, cx| {
+        window.activate_window();
+        MultiWorkspace::test_new(project, window, cx)
+    });
+    cx.run_until_parked();
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    for (answer, expected) in [("Cancel", 0), ("Discard Without Backup", 1)] {
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.focus_panel::<SvnPanel>(window, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down delete");
+        cx.run_until_parked();
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        cx.simulate_prompt_answer(answer);
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let requests = &cx.global::<Registry>().test_requests;
+            let retries = requests.iter().filter(|request| matches!(&request.operation,
+                Operation::DiscardWithoutBackup { unlock: false, fingerprint } if fingerprint == "reviewed"
+            )).collect::<Vec<_>>();
+            assert_eq!(retries.len(), expected);
+            for retry in retries {
+                assert_eq!(retry.selection.len(), 1);
+                assert_eq!(retry.selection.first().map(|entry| entry.path.clone()), Some(root.join("changed.txt")));
+            }
+        });
+    }
+    Ok(())
+}
+
+#[gpui::test]
+async fn stash_and_discard_review_paths_and_locks(cx: &mut TestAppContext) {
+    let result = exercise_stash_review(cx).await;
+    assert!(result.is_ok(), "{result:?}");
+}
+
+async fn exercise_stash_review(cx: &mut TestAppContext) -> Result<()> {
+    init_test(cx);
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("stash-review");
+    create_wc(&root)?;
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(&root, json!({"changed.txt": "edited"}))
+        .await;
+    let project = Project::test(fs, [root.as_path()], cx).await;
+    let (multi, cx) = cx.add_window_view(|window, cx| {
+        window.activate_window();
+        MultiWorkspace::test_new(project, window, cx)
+    });
+    cx.run_until_parked();
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.focus_panel::<SvnPanel>(window, cx)
+    });
+    cx.run_until_parked();
+    let browser = workspace
+        .read_with(cx, |workspace, cx| {
+            workspace.panel::<SvnPanel>(cx)?.read(cx).current_browser()
+        })
+        .context("Missing browser")?;
+    let changed = Entry {
+        path: root.join("changed.txt"),
+        state: State::Modified,
+        versioned: true,
+        local_lock: Some(svn::Lock {
+            token: "token".into(),
+            owner: "owner".into(),
+            comment: "Working".into(),
+            created_micros: 1,
+        }),
+        ..Default::default()
+    };
+    let child = root.join("problem/child.txt");
+    browser.update_in(cx, |browser, window, cx| {
+        browser.commit.update(cx, |editor, cx| {
+            editor.set_text("Draft to keep", window, cx)
+        });
+        browser.repository.update(cx, |repository, _| {
+            repository.snapshot.entries = vec![
+                changed.clone(),
+                Entry {
+                    path: root.join("problem"),
+                    directory: true,
+                    versioned: true,
+                    state: State::Conflicted,
+                    conflict: Some(svn::ConflictKind::Tree),
+                    ..Default::default()
+                },
+                Entry {
+                    path: child.clone(),
+                    versioned: true,
+                    state: State::Modified,
+                    ..Default::default()
+                },
+            ];
+        });
+        browser.checked = BTreeSet::from([changed.path.clone(), child.clone()]);
+        browser.command(commands::Command::Stash, None, window, cx);
+    });
+    cx.run_until_parked();
+    let form = workspace
+        .read_with(cx, |workspace, cx| {
+            workspace.active_modal::<dialog::Dialog>(cx)
+        })
+        .context("Missing stash review")?;
+    form.read_with(cx, |form, cx| {
+        let editor = form.editor("Message").context("Missing stash message")?;
+        assert_eq!(editor.read(cx).text(cx), "Draft to keep");
+        assert!(form.details().contains("Excluded 1"));
+        assert!(form.details().contains("child.txt"));
+        anyhow::Ok(())
+    })?;
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    browser.update_in(cx, |browser, window, cx| {
+        assert_eq!(browser.commit.read(cx).text(cx), "Draft to keep");
+        assert!(cx.global::<Registry>().test_requests.iter().any(|request| {
+            matches!(&request.operation, Operation::Stash(svn::StashAction::Create { message, unlock: false })
+                if message == "Draft to keep" && request.selection == [changed.clone()])
+        }));
+        browser.repository.update(cx, |repository, _| {
+            repository.snapshot.entries = vec![changed.clone()];
+        });
+        browser.checked = BTreeSet::from([changed.path.clone()]);
+        browser.command(commands::Command::Discard, None, window, cx);
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("Discard Without Backup");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let requests = &cx.global::<Registry>().test_requests;
+        assert!(
+            requests
+                .iter()
+                .any(|request| matches!(&request.operation, Operation::Revert { unlock: true }))
+        );
+        assert!(requests.iter().any(|request| matches!(
+            &request.operation,
+            Operation::DiscardWithoutBackup { unlock: true, .. }
+        )));
+    });
+    Ok(())
+}
+
+#[gpui::test]
+async fn changing_svn_dock_moves_the_visible_panel(cx: &mut TestAppContext) {
+    let result = exercise_dock_setting(cx).await;
+    assert!(result.is_ok(), "{result:?}");
+}
+
+async fn exercise_dock_setting(cx: &mut TestAppContext) -> Result<()> {
+    use gpui::UpdateGlobal as _;
+    use workspace::dock::DockPosition;
+    init_test(cx);
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("dock");
+    create_wc(&root)?;
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(&root, json!({})).await;
+    let project = Project::test(fs, [root.as_path()], cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    cx.run_until_parked();
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    let panel = workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.open_panel::<SvnPanel>(window, cx);
+            workspace.left_dock().read(cx).panel::<SvnPanel>()
+        })
+        .context("Default SVN dock")?;
+    for (side, expected) in [
+        (Some("right"), DockPosition::Right),
+        (Some("left"), DockPosition::Left),
+        (Some("right"), DockPosition::Right),
+        (None, DockPosition::Left),
+    ] {
+        let mut settings = json!({"session": {"trust_all_worktrees": true}});
+        if let Some(side) = side {
+            settings["svn"] = json!({"dock": side});
+        }
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.set_user_settings(&settings.to_string(), cx).result()
+            })
+        })?;
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            let dock = workspace.dock_at_position(expected).read(cx);
+            assert_eq!(SvnSettings::get_global(cx).dock, expected, "{settings}");
+            assert!(dock.panel::<SvnPanel>().is_some(), "{settings}");
+            assert!(dock.is_open(), "{settings}");
+            assert_eq!(
+                dock.visible_panel().map(|item| item.panel_id()),
+                Some(panel.entity_id())
+            );
+            assert_eq!(
+                workspace
+                    .all_docks()
+                    .iter()
+                    .filter(|dock| dock.read(cx).panel::<SvnPanel>().is_some())
+                    .count(),
+                1
+            );
+        });
+    }
+    Ok(())
+}
+
+#[gpui::test]
+async fn restart_restores_nested_copy_and_late_panel(cx: &mut TestAppContext) {
+    let result = exercise_restart(cx).await;
+    assert!(result.is_ok(), "{result:?}");
+}
+
+async fn exercise_restart(cx: &mut TestAppContext) -> Result<()> {
+    use workspace::dock::Panel as _;
+    init_test(cx);
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("main");
+    let nested = root.join("nested");
+    create_wc(&root)?;
+    create_wc(&nested)?;
+    let file = nested.join("changed.txt");
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(&root, json!({"nested":{"changed.txt":"text"}}))
+        .await;
+    let project = Project::test(fs, [root.as_path()], cx).await;
+    let (multi, cx) = cx.add_window_view(|window, cx| {
+        window.activate_window();
+        MultiWorkspace::test_new(project.clone(), window, cx)
+    });
+    cx.run_until_parked();
+    let first = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    first
+        .update_in(cx, |workspace, window, cx| {
+            assert!(!workspace.left_dock().read(cx).is_open());
+            let panel = workspace.panel::<SvnPanel>(cx).context("Automatic panel")?;
+            assert!(panel.read(cx).icon(window, cx).is_some());
+            Ok::<_, anyhow::Error>(workspace.open_abs_path(file, Default::default(), window, cx))
+        })?
+        .await?;
+    cx.run_until_parked();
+    cx.dispatch_action(DetectWorkingCopy);
+    cx.run_until_parked();
+    let selected = |workspace: &Workspace, cx: &App| {
+        let browser = workspace
+            .panel::<SvnPanel>(cx)?
+            .read(cx)
+            .current_browser()?;
+        Some(browser.read(cx).root.path.clone())
+    };
+    let layout = first.update_in(cx, |workspace, window, cx| {
+        assert_eq!(selected(workspace, cx), Some(nested.clone()));
+        workspace.capture_dock_state(window, cx)
+    });
+    assert!(layout.left.visible);
+    let app_state = first.read_with(cx, |workspace, _| workspace.app_state().clone());
+    let restored = cx.update(|window, cx| {
+        cx.new(|cx| Workspace::new(None, project.clone(), app_state.clone(), window, cx))
+    });
+    restored.update_in(cx, |workspace, window, cx| {
+        assert!(workspace.panel::<SvnPanel>(cx).is_none());
+        workspace.set_dock_structure(layout.clone(), window, cx);
+        workspace.finish_dock_restoration(cx);
+    });
+    cx.run_until_parked();
+    let closed = restored.update_in(cx, |workspace, window, cx| {
+        assert_eq!(selected(workspace, cx), Some(nested.clone()));
+        assert_eq!(
+            workspace
+                .left_dock()
+                .read(cx)
+                .visible_panel()
+                .map(|panel| panel.persistent_name()),
+            Some("SvnPanel")
+        );
+        workspace.close_panel::<SvnPanel>(window, cx);
+        workspace.capture_dock_state(window, cx)
+    });
+    assert!(!closed.left.visible);
+    let switched = cx.update(|window, cx| {
+        cx.new(|cx| Workspace::new(None, project.clone(), app_state.clone(), window, cx))
+    });
+    switched.update_in(cx, |workspace, window, cx| {
+        use workspace::dock::{DockPosition, test::TestPanel};
+        assert!(workspace.panel::<SvnPanel>(cx).is_none());
+        workspace.finish_dock_restoration(cx);
+        workspace.set_dock_structure(layout, window, cx);
+        let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+        workspace.add_panel(panel, window, cx);
+        workspace.open_panel::<TestPanel>(window, cx);
+    });
+    cx.run_until_parked();
+    switched.read_with(cx, |workspace, cx| {
+        assert!(workspace.panel::<SvnPanel>(cx).is_some());
+        assert_eq!(
+            workspace
+                .left_dock()
+                .read(cx)
+                .visible_panel()
+                .map(|panel| panel.persistent_name()),
+            Some(workspace::dock::test::TestPanel::persistent_name())
+        );
+    });
+    std::fs::rename(nested.join(".svn"), nested.join("removed"))?;
+    let reopened = cx.update(|window, cx| {
+        cx.new(|cx| Workspace::new(None, project.clone(), app_state.clone(), window, cx))
+    });
+    reopened.update_in(cx, |workspace, window, cx| {
+        assert!(workspace.panel::<SvnPanel>(cx).is_none());
+        workspace.finish_dock_restoration(cx);
+        workspace.set_dock_structure(closed, window, cx);
+    });
+    cx.run_until_parked();
+    reopened.read_with(cx, |workspace, cx| {
+        assert_eq!(selected(workspace, cx), Some(root.clone()));
+        assert!(!workspace.left_dock().read(cx).is_open());
+        assert!(
+            cx.global::<Registry>()
+                .test_requests
+                .iter()
+                .all(|request| !request.operation.uses_network())
         );
     });
     Ok(())
@@ -712,10 +1313,13 @@ async fn verify_multi_workspace(cx: &mut TestAppContext) -> Result<()> {
     cx.update(|_, cx| transfer.finish(cx));
     cx.run_until_parked();
     first_browser.update_in(cx, |browser, window, cx| {
-        browser.change_page(Page::Files, window, cx);
+        browser.change_page(Page::Log, window, cx);
     });
     cx.run_until_parked();
-    assert!(first_browser.read_with(cx, |browser, _| !browser.files.is_empty()));
+    assert_eq!(
+        first_browser.read_with(cx, |browser, _| browser.page),
+        Page::Log
+    );
     Ok(())
 }
 
@@ -769,6 +1373,7 @@ async fn exercise_external_update(cx: &mut TestAppContext) -> Result<()> {
                 Operation::Update {
                     revision: svn::Revision::Head,
                     include_externals,
+                    approved: None,
                 },
                 vec![],
                 window,
@@ -878,6 +1483,57 @@ fn overlapping_operations_and_unwritten_checkout_targets_are_blocked() -> Result
 }
 
 #[test]
+fn remembered_paths_require_the_same_workspace_and_checkout() -> Result<()> {
+    use std::os::windows::fs::FileTimesExt as _;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("parent");
+    let project = root.join("project");
+    let nested = project.join("nested");
+    create_wc(&root)?;
+    create_wc(&nested)?;
+    let folder = Folder {
+        id: project::WorktreeId::from_usize(1),
+        directory: project,
+        canonical: None,
+        settings: SvnSettings::from_settings(&Default::default()),
+    };
+    let folders = vec![folder.clone()];
+    let file = session::location(&folders, Some("first".into()));
+    assert_ne!(file, session::location(&folders, Some("second".into())));
+    let mut moved = folder.clone();
+    moved.directory = root.join("other");
+    assert_ne!(file, session::location(&[moved], Some("first".into())));
+    let roots = detect(folders.clone(), vec![(folder.id, nested.clone())]);
+    let identities = roots
+        .iter()
+        .filter_map(|root| session::identity(root).map(|id| (root.path.clone(), id)))
+        .collect::<HashMap<_, _>>();
+    let mut saved = session::Saved::default();
+    saved.update_roots(&roots, &identities);
+    let approval = &identities.get(&root).context("No parent")?.approval;
+    saved.remember(&[(root.clone(), approval.clone())]);
+    assert!(saved.approved(&root, approval));
+    assert_eq!(
+        saved.candidates(&folders),
+        vec![(folder.id, nested.clone())]
+    );
+    for path in [&root, &nested] {
+        let file = std::fs::File::options()
+            .write(true)
+            .open(path.join(".svn/wc.db"))?;
+        file.set_times(std::fs::FileTimes::new().set_created(std::time::UNIX_EPOCH))?;
+    }
+    assert!(saved.candidates(&folders).is_empty());
+    let parent = roots
+        .iter()
+        .find(|item| item.path == root)
+        .context("Missing parent")?;
+    let replacement = session::identity(parent).context("Missing replacement")?;
+    assert!(!saved.approved(&root, &replacement.approval));
+    Ok(())
+}
+
+#[test]
 fn discovery_groups_nested_projects_and_explicit_roots() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path().join("main");
@@ -942,13 +1598,19 @@ fn filtered_ranges_and_folders_stay_in_scope() -> Result<()> {
     let target = tree.for_action(last, Page::Changes);
     assert_eq!(
         target.action_paths(),
-        vec![root.join("a/foo.txt"), root.join("b/foo.txt")]
+        vec![
+            root.join("a/foo.txt"),
+            root.join("b"),
+            root.join("b/foo.txt")
+        ]
     );
-    assert_eq!(target.visible_changes.as_deref(), Some(&tree.marked));
+    let files = [root.join("a/foo.txt"), root.join("b/foo.txt")];
     assert_eq!(
-        target.visible_lock_files.as_deref(),
-        Some(target.action_paths().as_slice())
+        target.visible_changes.as_deref(),
+        Some(&BTreeSet::from(files.clone()))
     );
+    assert_eq!(target.visible_lock_files.as_deref(), Some(files.as_slice()));
+    tree.marked.clear();
     let folder = tree
         .rows
         .iter()
@@ -992,6 +1654,239 @@ fn filter_scope_and_partial_selection() {
 }
 
 #[gpui::test]
+async fn folder_preview_and_log_divider(cx: &mut TestAppContext) {
+    let result = exercise_folder_preview(cx).await;
+    assert!(result.is_ok(), "{result:?}");
+}
+
+async fn exercise_folder_preview(cx: &mut TestAppContext) -> Result<()> {
+    use gpui::{Focusable as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, point, px};
+    use std::time::Duration;
+    init_test(cx);
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("folder-preview");
+    create_wc(&root)?;
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(&root, json!({"Game": {"src": {"file.rs": "changed"}}}))
+        .await;
+    let project = Project::test(fs, [root.as_path()], cx).await;
+    let (multi, cx) = cx.add_window_view(|window, cx| {
+        window.activate_window();
+        let mut multi = MultiWorkspace::test_new(project.clone(), window, cx);
+        multi.set_random_database_id(cx);
+        multi
+    });
+    cx.run_until_parked();
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.focus_panel::<SvnPanel>(window, cx)
+    });
+    cx.run_until_parked();
+    let panel = workspace
+        .read_with(cx, |workspace, cx| workspace.panel::<SvnPanel>(cx))
+        .context("Missing panel")?;
+    let browser = panel
+        .read_with(cx, |panel, _| panel.current_browser())
+        .context("Missing browser")?;
+    let folder = root.join("Game");
+    browser.update(cx, |browser, cx| {
+        browser.settings.auto_check_incoming = Some(false);
+        browser.repository.update(cx, |repo, _| {
+            repo.snapshot.entries = vec![
+                Entry {
+                    path: folder.clone(),
+                    directory: true,
+                    versioned: true,
+                    state: State::Modified,
+                    properties: State::Modified,
+                    ..Default::default()
+                },
+                Entry {
+                    path: folder.join("src/file.rs"),
+                    versioned: true,
+                    state: State::Modified,
+                    ..Default::default()
+                },
+            ];
+        });
+        browser.rebuild(cx);
+        assert_eq!(browser.tree.rows.len(), 3);
+    });
+    cx.run_until_parked();
+    let click = |selector: &'static str, cx: &mut VisualTestContext| -> Result<()> {
+        let position = cx
+            .debug_bounds(selector)
+            .with_context(|| format!("Missing {selector}"))?
+            .center();
+        cx.simulate_click(position, Modifiers::default());
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        Ok(())
+    };
+    let requests = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            cx.global::<Registry>()
+                .test_requests
+                .iter()
+                .filter(|request| matches!(request.operation, Operation::Diff { .. }))
+                .count()
+        })
+    };
+    click("svn-item-1", cx)?;
+    assert_eq!(requests(cx), 0);
+    browser.read_with(cx, |browser, _| {
+        assert_eq!(browser.tree.rows.len(), 3);
+        assert_eq!(
+            browser.selected.as_ref().and_then(|row| row.path.clone()),
+            Some(folder.join("src"))
+        );
+    });
+    let child = cx
+        .debug_bounds("svn-item-2")
+        .context("Missing child file")?
+        .center();
+    cx.simulate_click(child, Modifiers::default());
+    cx.run_until_parked();
+    click("svn-folder-toggle-0", cx)?;
+    assert_eq!(
+        browser.read_with(cx, |browser, _| browser.tree.rows.len()),
+        1
+    );
+    click("svn-folder-toggle-0", cx)?;
+    assert_eq!(requests(cx), 0);
+    click("svn-item-0", cx)?;
+    assert_eq!(requests(cx), 1);
+    assert!(cx.debug_bounds("svn-property-changes").is_some());
+    cx.update(|window, cx| {
+        let state = browser.read(cx);
+        assert!(panel.focus_handle(cx).is_focused(window));
+        assert_eq!(state.tree.rows.len(), 3);
+        assert_eq!(
+            state.selected.as_ref().and_then(|row| row.path.as_ref()),
+            Some(&folder)
+        );
+        let preview = workspace
+            .read(cx)
+            .active_pane()
+            .read(cx)
+            .preview_item()
+            .and_then(|item| item.downcast::<diff::DiffView>())
+            .context("Missing property preview")?;
+        assert_eq!(
+            preview.read(cx).location(cx).map(|(_, path)| path),
+            Some(folder.clone())
+        );
+        anyhow::Ok(())
+    })?;
+    cx.simulate_keystrokes("left right");
+    cx.run_until_parked();
+    assert_eq!(
+        browser.read_with(cx, |browser, _| browser.tree.rows.len()),
+        3
+    );
+    assert_eq!(requests(cx), 1);
+    browser.update_in(cx, |browser, window, cx| {
+        browser.log = vec![svn::LogEntry {
+            revision: 3,
+            author: "Lee".into(),
+            date: "2026-03-12".into(),
+            message: "Update ignores".into(),
+            paths: [("/Game", true), ("/Game/readme", false)]
+                .map(|(path, directory)| svn::LogPath {
+                    path: path.into(),
+                    directory,
+                    action: 'M',
+                    copy_from: None,
+                })
+                .into(),
+        }];
+        browser.switch_page(Page::Log, true, window, cx);
+    });
+    cx.run_until_parked();
+    click("svn-item-0", cx)?;
+    assert_eq!(requests(cx), 2);
+    cx.update(|_, cx| {
+        assert!(cx.global::<Registry>().test_requests.iter().any(|request| matches!(
+            &request.operation, Operation::Diff { comparison: svn::Comparison::Historical { path, revision: 3 }, .. } if path.directory
+        )));
+        assert_eq!(browser.read(cx).tree.detail_paths.len(), 2);
+    });
+    click("svn-folder-toggle-0", cx)?;
+    assert_eq!(
+        browser.read_with(cx, |browser, _| browser.tree.detail_paths.len()),
+        1
+    );
+    assert_eq!(requests(cx), 2);
+    let region = cx.debug_bounds("svn-log-split").context("Missing split")?;
+    let divider = |cx: &mut VisualTestContext| {
+        cx.debug_bounds("svn-log-divider")
+            .context("Missing divider")
+            .map(|bounds| bounds.center())
+    };
+    for target in [0.68, 0.32] {
+        let start = divider(cx)?;
+        let end = point(start.x, region.top() + region.size.height * target);
+        cx.simulate_mouse_move(start, None, Modifiers::default());
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(
+            start + point(px(0.), px(8.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        let actual = divider(cx)?;
+        assert!(
+            (actual.y - end.y).abs() < px(3.),
+            "{start:?} -> {end:?}, got {actual:?}"
+        );
+    }
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    let (id, app_state) = workspace.read_with(cx, |workspace, _| {
+        (workspace.database_id(), workspace.app_state().clone())
+    });
+    let id = id.context("Missing workspace ID")?;
+    for (workspace_id, expected) in [(Some(id), 0.32), (None, 0.5)] {
+        let restored = cx.update(|window, cx| {
+            cx.new(|cx| {
+                Workspace::new(workspace_id, project.clone(), app_state.clone(), window, cx)
+            })
+        });
+        cx.run_until_parked();
+        let split = restored
+            .read_with(cx, |workspace, cx| {
+                let panel = workspace.panel::<SvnPanel>(cx)?;
+                let browser = panel.read(cx).current_browser()?;
+                Some(browser.read(cx).log_split)
+            })
+            .context("Missing restored log split")?;
+        assert!((split - expected).abs() < 0.03, "{workspace_id:?}: {split}");
+    }
+
+    let position = divider(cx)?;
+    for click_count in [1, 2] {
+        cx.simulate_event(MouseDownEvent {
+            position,
+            button: MouseButton::Left,
+            click_count,
+            ..Default::default()
+        });
+        cx.simulate_event(MouseUpEvent {
+            position,
+            button: MouseButton::Left,
+            click_count,
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    }
+    assert!((divider(cx)?.y - region.center().y).abs() < px(1.));
+    Ok(())
+}
+
+#[gpui::test]
 async fn preview_follows_the_tree_until_pinned(cx: &mut TestAppContext) {
     let result = exercise_previews(cx).await;
     assert!(result.is_ok(), "{result:?}");
@@ -1004,8 +1899,10 @@ async fn exercise_previews(cx: &mut TestAppContext) -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path().join("preview");
     create_wc(&root)?;
+    let source = "FIRST\nmiddle\nLAST\n";
+    std::fs::write(root.join("other.txt"), source)?;
     let fs = FakeFs::new(cx.executor());
-    fs.insert_tree(&root, json!({"changed.txt":"changed","other.txt":"other"}))
+    fs.insert_tree(&root, json!({"changed.txt":"changed","other.txt":source}))
         .await;
     let project = Project::test(fs, [root.as_path()], cx).await;
     let (multi, cx) = cx.add_window_view(|window, cx| {
@@ -1076,6 +1973,31 @@ async fn exercise_previews(cx: &mut TestAppContext) -> Result<()> {
         assert!(pane.preview_item_id().is_none());
         assert_eq!(pane.active_item().map(|item| item.item_id()), previous);
         assert_eq!(pane.items_of_type::<diff::DiffView>().count(), 1);
+    });
+    let comparison = workspace
+        .read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<diff::DiffView>(cx)
+        })
+        .context("Pinned comparison")?;
+    comparison.update_in(cx, |view, window, cx| {
+        view.navigate_change(1, window, cx);
+        view.jump_to_source(window, cx);
+    });
+    cx.run_until_parked();
+    let editor = workspace
+        .read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<editor::Editor>(cx)
+        })
+        .context("Source file editor")?;
+    editor.update_in(cx, |editor, window, cx| {
+        let snapshot = editor.snapshot(window, cx);
+        assert_eq!(
+            editor
+                .selections
+                .newest::<language::Point>(&snapshot)
+                .head(),
+            language::Point::new(2, 0)
+        );
     });
     workspace.update_in(cx, |workspace, window, cx| {
         workspace.focus_panel::<SvnPanel>(window, cx)
@@ -1162,6 +2084,307 @@ async fn exercise_previews(cx: &mut TestAppContext) -> Result<()> {
 }
 
 #[gpui::test]
+async fn split_stash_and_log_selection(cx: &mut TestAppContext) {
+    let result = exercise_split_pages(cx).await;
+    assert!(result.is_ok(), "{result:?}");
+}
+
+async fn exercise_split_pages(cx: &mut TestAppContext) -> Result<()> {
+    init_test(cx);
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("stash-browser");
+    create_wc(&root)?;
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(&root, json!({"changed.txt": "changed"}))
+        .await;
+    let project = Project::test(fs, [root.as_path()], cx).await;
+    let (multi, cx) = cx.add_window_view(|window, cx| {
+        window.activate_window();
+        let mut multi = MultiWorkspace::test_new(project.clone(), window, cx);
+        multi.set_random_database_id(cx);
+        multi
+    });
+    cx.run_until_parked();
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.focus_panel::<SvnPanel>(window, cx)
+    });
+    cx.run_until_parked();
+    let panel = workspace
+        .read_with(cx, |workspace, cx| workspace.panel::<SvnPanel>(cx))
+        .context("Missing panel")?;
+    let browser = panel
+        .read_with(cx, |panel, _| panel.current_browser())
+        .context("Missing browser")?;
+    browser.update_in(cx, |browser, window, cx| {
+        browser.settings.auto_check_incoming = Some(false);
+        browser.change_page(Page::Stashes, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("svn-log-divider").is_some());
+    browser.update(cx, |browser, cx| {
+        assert_eq!(browser.tree.rows.len(), 2);
+        assert_eq!(browser.tree.detail_paths.len(), 3);
+        assert_eq!(
+            browser.tree.rows.first().map(|row| row.title.as_str()),
+            Some("Manual")
+        );
+        assert!(
+            browser
+                .tree
+                .rows
+                .first()
+                .is_some_and(|row| row.detail.contains("second line"))
+        );
+        browser.resize_log(0.7, cx);
+        assert!((browser.stash_split - 0.7).abs() < 0.001);
+        assert!((browser.log_split - 0.5).abs() < 0.001);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter space down space delete");
+    cx.run_until_parked();
+    let start = browser.read_with(cx, |browser, cx| {
+        assert_eq!(
+            browser.stash_checked,
+            BTreeSet::from([PathBuf::from("old/b")])
+        );
+        assert_eq!(
+            browser.selected.as_ref().map(|row| row.title.as_str()),
+            Some("a")
+        );
+        assert!(
+            workspace
+                .read(cx)
+                .active_modal::<dialog::Dialog>(cx)
+                .is_none()
+        );
+        cx.global::<Registry>().test_requests.len()
+    });
+    cx.simulate_keystrokes("f5");
+    cx.run_until_parked();
+    browser.read_with(cx, |browser, cx| {
+        assert_eq!(
+            browser.selected.as_ref().map(|row| row.title.as_str()),
+            Some("a")
+        );
+        assert_eq!(
+            browser.stash_checked,
+            BTreeSet::from([PathBuf::from("old/b")])
+        );
+        let mut requests = cx.global::<Registry>().test_requests.iter().skip(start);
+        assert!(matches!(requests.next().map(|request| &request.operation),
+            Some(Operation::Status(options)) if options.remote));
+        assert!(
+            requests.any(|request| matches!(
+                request.operation,
+                Operation::Stash(svn::StashAction::List)
+            ))
+        );
+    });
+    for (index, expected_count, should_delete) in [(0, 1, false), (0, 0, true), (1, 0, false)] {
+        let start = browser.update_in(cx, |browser, window, cx| {
+            let stash = browser
+                .tree
+                .rows
+                .get(index)
+                .cloned()
+                .context("Missing stash")?;
+            let start = cx.global::<Registry>().test_requests.len();
+            browser.command(commands::Command::StashApply, Some(stash), window, cx);
+            anyhow::Ok(start)
+        })?;
+        cx.run_until_parked();
+        assert!(workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<dialog::Dialog>(cx).is_some()
+        }));
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        browser.read_with(cx, |browser, cx| {
+            let request = cx
+                .global::<Registry>()
+                .test_requests
+                .iter()
+                .skip(start)
+                .find_map(|request| {
+                    if let Operation::Stash(svn::StashAction::Apply {
+                        paths,
+                        remove_after,
+                        ..
+                    }) = &request.operation
+                    {
+                        Some((paths, remove_after))
+                    } else {
+                        None
+                    }
+                })
+                .context("Missing stash apply")?;
+            assert_eq!(
+                (request.0.len(), *request.1),
+                (expected_count, should_delete)
+            );
+            assert!(browser.stash_checked.is_empty());
+            anyhow::Ok(())
+        })?;
+    }
+    browser.update_in(cx, |browser, window, cx| {
+        let row = browser
+            .tree
+            .detail_paths
+            .iter()
+            .find(|row| row.title == "a")
+            .cloned()
+            .context("Missing partial stash target")?;
+        browser.check(&row, cx);
+        let stash = browser
+            .tree
+            .rows
+            .first()
+            .cloned()
+            .context("Missing stash")?;
+        browser.command(commands::Command::StashApply, Some(stash), window, cx);
+        anyhow::Ok(())
+    })?;
+    cx.run_until_parked();
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    browser.read_with(cx, |browser, _| {
+        assert!(browser.error);
+        assert_eq!(
+            browser.stash_checked,
+            BTreeSet::from([PathBuf::from("old/a")])
+        );
+    });
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.focus_panel::<SvnPanel>(window, cx)
+    });
+    browser.update_in(cx, |browser, window, cx| {
+        browser.change_page(Page::Log, window, cx)
+    });
+    cx.run_until_parked();
+    let log_positions = |cx: &mut VisualTestContext| {
+        let divider = cx
+            .debug_bounds("svn-log-divider")
+            .context("Missing divider")?;
+        let path = cx
+            .debug_bounds("svn-item-0")
+            .context("Missing first path")?;
+        anyhow::Ok((divider.top(), path.top()))
+    };
+    for split in [0.5, 0.65] {
+        browser.update(cx, |browser, cx| browser.resize_log(split, cx));
+        cx.run_until_parked();
+        let before = log_positions(cx)?;
+        cx.simulate_keystrokes("f5");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("svn-status-message").is_some());
+        assert_eq!(log_positions(cx)?, before);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(8));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("svn-status-message").is_none());
+        assert_eq!(log_positions(cx)?, before);
+    }
+    browser.update(cx, |browser, cx| {
+        if let Some(top) = browser.log.first_mut() {
+            top.author.clear();
+            top.message = "  \n  ".into();
+        }
+        browser.rebuild(cx);
+        assert!(
+            browser.tree.rows.first().is_some_and(
+                |row| row.title == "No message" && row.badge.contains("Unknown author")
+            )
+        );
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down right down");
+    cx.run_until_parked();
+    let filter = |value: &'static str, cx: &mut VisualTestContext| {
+        browser.update_in(cx, |browser, window, cx| {
+            browser
+                .filters
+                .update(cx, |editor, cx| editor.set_text(value, window, cx));
+            browser.rebuild(cx);
+        });
+        cx.run_until_parked();
+    };
+    let verify_path = |number: i32, cx: &mut VisualTestContext| {
+        browser.read_with(cx, |browser, _| {
+            assert!(
+                matches!(browser.selected.as_ref().map(|row| &row.kind),
+                Some(tree::Kind::Historical(revision, _)) if *revision == number),
+                "expected r{number}"
+            );
+        });
+    };
+    verify_path(724, cx);
+    filter("r690", cx);
+    filter("", cx);
+    verify_path(724, cx);
+    filter("r690", cx);
+    cx.simulate_keystrokes("right down");
+    cx.run_until_parked();
+    verify_path(690, cx);
+    filter("", cx);
+    verify_path(690, cx);
+    let visible_position = |cx: &mut VisualTestContext| -> Result<gpui::Pixels> {
+        let row = cx
+            .debug_bounds("svn-selected-revision")
+            .context("Selected row is offscreen")?;
+        Ok(row.top())
+    };
+    let previous = visible_position(cx)?;
+    browser.update(cx, |browser, cx| {
+        let mut entry = browser.log.first().context("Missing history")?.clone();
+        entry.revision += 1;
+        browser.log.insert(0, entry);
+        browser.rebuild_from(0, true, cx);
+        anyhow::Ok(())
+    })?;
+    cx.run_until_parked();
+    verify_path(690, cx);
+    let current = visible_position(cx)?;
+    assert!(
+        (previous - current).abs() < gpui::px(1.),
+        "{previous:?} -> {current:?}"
+    );
+    cx.simulate_resize(gpui::size(gpui::px(800.), gpui::px(360.)));
+    browser.update(cx, |browser, cx| browser.resize_log(0.85, cx));
+    cx.run_until_parked();
+    let region = cx.debug_bounds("svn-log-split").context("Missing split")?;
+    let divider = cx
+        .debug_bounds("svn-log-divider")
+        .context("Missing divider")?;
+    browser.update(cx, |browser, cx| {
+        browser.message(false, "Checked server".into(), cx);
+        browser.repository.update(cx, |repository, _| {
+            repository.job = Some(Default::default());
+            repository.activity = "Loading history".into();
+        });
+    });
+    cx.run_until_parked();
+    let progress = cx
+        .debug_bounds("svn-progress")
+        .context("Missing progress")?;
+    assert!(progress.top() >= divider.bottom() && progress.bottom() <= region.bottom());
+    assert!(cx.debug_bounds("svn-status-message").is_none());
+    assert_eq!(cx.debug_bounds("svn-log-divider"), Some(divider));
+    browser.update(cx, |browser, cx| {
+        browser
+            .repository
+            .update(cx, |repository, _| repository.job = None);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let message = cx
+        .debug_bounds("svn-status-message")
+        .context("Missing server status")?;
+    assert!(message.top() >= divider.bottom() && message.bottom() <= region.bottom());
+    assert_eq!(cx.debug_bounds("svn-log-divider"), Some(divider));
+    Ok(())
+}
+
+#[gpui::test]
 async fn staging_moves_and_unstaging_mixed_selections(cx: &mut TestAppContext) {
     let result = exercise_staging(cx).await;
     assert!(result.is_ok(), "{result:?}");
@@ -1186,13 +2409,21 @@ async fn exercise_staging(cx: &mut TestAppContext) -> Result<()> {
             workspace.panel::<SvnPanel>(cx)?.read(cx).current_browser()
         })
         .context("Missing browser")?;
-    for accept in [false, true] {
+    for (exact, omitted, excluded, accept) in [
+        (false, false, false, false),
+        (false, false, false, true),
+        (true, true, false, false),
+        (true, false, true, false),
+        (true, false, false, true),
+    ] {
         browser.update_in(cx, |browser, window, cx| {
+            browser.settings.exclusions = vec!["other.txt".into()];
             browser.repository.update(cx, |repo, _| {
                 repo.snapshot.entries = vec![
                     Entry {
                         path: root.join("new.txt"),
                         state: State::Unversioned,
+                        stamp: Some((if exact { 3 } else { 4 }, 1)),
                         ..Default::default()
                     },
                     Entry {
@@ -1202,19 +2433,45 @@ async fn exercise_staging(cx: &mut TestAppContext) -> Result<()> {
                         ..Default::default()
                     },
                 ];
+                if excluded {
+                    repo.snapshot.entries.push(Entry {
+                        path: root.join("other.txt"),
+                        stamp: Some((3, 1)),
+                        state: State::Unversioned,
+                        ..Default::default()
+                    });
+                }
+                if omitted {
+                    repo.snapshot.entries.push(Entry {
+                        path: root.join("unknown"),
+                        directory: true,
+                        state: State::Unversioned,
+                        omitted_children: Some(svn::OmittedChildren::Limit(1000)),
+                        ..Default::default()
+                    });
+                }
             });
             browser.rebuild(cx);
             browser.checked = BTreeSet::from([root.join("old.txt")]);
             browser.command(commands::Command::Stage, None, window, cx);
         });
         cx.run_until_parked();
-        let dialog = workspace
-            .read_with(cx, |workspace, cx| {
-                workspace.active_modal::<dialog::Dialog>(cx)
-            })
-            .context("Missing move review")?;
+        let dialog = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<dialog::Dialog>(cx)
+        });
+        if exact && !omitted && !excluded {
+            assert!(dialog.is_none());
+            cx.update(|_, cx| {
+                assert!(cx.global::<Registry>().test_requests.iter().any(|request| {
+                    matches!(&request.operation, Operation::StageExactMoves { renames }
+                        if renames.len() == 1 && request.selection.len() == 2)
+                }));
+            });
+            continue;
+        }
+        let dialog = dialog.context("Missing move review")?;
         if accept {
-            assert!(dialog.update(cx, |dialog, cx| dialog.accept_move(cx)));
+            assert!(dialog.update(cx, |dialog, cx| dialog.accept_move(0, cx)));
         } else {
             cx.dispatch_action(menu::Confirm);
         }
@@ -1249,6 +2506,39 @@ async fn exercise_staging(cx: &mut TestAppContext) -> Result<()> {
             anyhow::Ok(())
         })?;
     }
+    let pair = |from: &str, to: &str, recommended| svn::RenamePair {
+        source: root.join(from),
+        destination: root.join(to),
+        source_hash: [0; 32],
+        destination_hash: [1; 32],
+        similarity: 90,
+        recommended,
+        source_properties: [0; 32],
+        destination_properties: [0; 32],
+    };
+    let answers = workspace.update_in(cx, |workspace, window, cx| {
+        dialog::Form::new("Commit Selected Changes", "Commit")
+            .check("Keep locks", true)
+            .move_choice("A to B", &pair("a", "b", true))
+            .move_choice("C to D", &pair("c", "d", true))
+            .move_choice("E to F", &pair("e", "f", true))
+            .move_choice("A to D", &pair("a", "d", false))
+            .show(workspace, window, cx)
+    });
+    cx.run_until_parked();
+    let dialog = workspace
+        .read_with(cx, |workspace, cx| {
+            workspace.active_modal::<dialog::Dialog>(cx)
+        })
+        .context("Missing move choices")?;
+    assert!(dialog.update(cx, |dialog, cx| dialog.accept_move(4, cx)));
+    cx.run_until_parked();
+    let answers = answers.await?;
+    assert!(answers.checked("Keep locks"));
+    assert!(answers.checked("E to F"));
+    assert!(answers.checked("A to D"));
+    assert!(!answers.checked("A to B"));
+    assert!(!answers.checked("C to D"));
     let folder = root.join("folder");
     for (command, row, count) in [
         (
@@ -1271,7 +2561,7 @@ async fn exercise_staging(cx: &mut TestAppContext) -> Result<()> {
                 path: root.join(name),
                 state,
                 versioned: state != State::Unversioned,
-                conflicted: state == State::Conflicted,
+                conflict: (state == State::Conflicted).then_some(svn::ConflictKind::Text),
                 ..Default::default()
             });
             browser.checked.clear();
@@ -1381,11 +2671,11 @@ async fn exercise_panel(cx: &mut TestAppContext) -> Result<()> {
         workspace.focus_panel::<SvnPanel>(window, cx);
     });
     cx.run_until_parked();
-    cx.simulate_keystrokes("ctrl-2");
+    cx.simulate_keystrokes("ctrl-3");
     cx.run_until_parked();
     assert_eq!(
         browser.read_with(cx, |browser, _| browser.page),
-        Page::Files
+        Page::Stashes
     );
     cx.simulate_keystrokes("ctrl-f");
     cx.run_until_parked();
@@ -1409,6 +2699,132 @@ async fn exercise_panel(cx: &mut TestAppContext) -> Result<()> {
                 .all(|request| !request.operation.uses_network())
         );
     });
+    cx.simulate_keystrokes("ctrl-2");
+    cx.run_until_parked();
+    assert_eq!(browser.read_with(cx, |browser, _| browser.page), Page::Log);
+    browser.read_with(cx, |browser, _| {
+        assert_eq!(
+            browser.selected.as_ref().and_then(tree::Row::revision),
+            Some(725)
+        );
+        assert_eq!(browser.tree.detail_paths.len(), 2);
+        assert!(
+            browser
+                .tree
+                .rows
+                .iter()
+                .all(|row| matches!(row.kind, tree::Kind::Revision(_) | tree::Kind::More))
+        );
+    });
+    browser.update_in(cx, |browser, window, cx| {
+        browser.command(
+            commands::Command::UpdateTo,
+            browser.selected.clone(),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        assert!(workspace.active_modal::<dialog::Dialog>(cx).is_some());
+        assert!(cx.global::<Registry>().test_requests.iter().any(|request| {
+            matches!(
+                request.operation,
+                Operation::PreviewUpdate { revision: 725 }
+            )
+        }));
+        assert!(
+            !cx.global::<Registry>()
+                .test_requests
+                .iter()
+                .any(|request| { matches!(request.operation, Operation::Update { .. }) })
+        );
+    });
+    cx.dispatch_action(menu::Cancel);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down right down");
+    cx.run_until_parked();
+    browser.read_with(cx, |browser, _| {
+        let selected = browser
+            .selected
+            .as_ref()
+            .context("Missing selected log path")?;
+        assert_eq!(selected.title, "file-724.rs");
+        assert!(matches!(selected.kind, tree::Kind::Historical(724, _)));
+        anyhow::Ok(())
+    })?;
+    cx.simulate_keystrokes("left left left up");
+    cx.run_until_parked();
+    browser.read_with(cx, |browser, _| {
+        assert_eq!(
+            browser.selected.as_ref().and_then(tree::Row::revision),
+            Some(725)
+        );
+        assert_eq!(
+            browser
+                .tree
+                .detail_paths
+                .last()
+                .map(|row| row.title.as_str()),
+            Some("file-725.rs")
+        );
+    });
+    cx.simulate_keystrokes("ctrl-1");
+    cx.run_until_parked();
+    for (filter, incoming) in [("nothing-matches", false), ("", true)] {
+        browser.update_in(cx, |browser, window, cx| {
+            browser
+                .commit
+                .update(cx, |editor, cx| editor.set_text("Review first", window, cx));
+            browser
+                .filters
+                .update(cx, |editor, cx| editor.set_text(filter, window, cx));
+            browser
+                .repository
+                .update(cx, |repo, _| repo.snapshot.incoming = incoming);
+            browser.rebuild(cx);
+            assert_eq!(browser.checked.len(), 1);
+            browser.command(commands::Command::Commit, None, window, cx);
+        });
+        cx.run_until_parked();
+        let form = workspace
+            .read_with(cx, |workspace, cx| {
+                workspace.active_modal::<dialog::Dialog>(cx)
+            })
+            .context("Hidden or incoming changes require review")?;
+        form.read_with(cx, |form, _| {
+            assert!(form.details().contains("changed.txt"));
+            assert_eq!(form.details().contains("Incoming changes"), incoming);
+        });
+        cx.dispatch_action(menu::Cancel);
+        cx.run_until_parked();
+    }
+    browser.update_in(cx, |browser, window, cx| {
+        browser
+            .repository
+            .update(cx, |repo, _| repo.snapshot.incoming = false);
+        browser
+            .commit
+            .update(cx, |editor, cx| editor.set_text("First draft", window, cx));
+        browser.refresh(false, window, cx);
+        browser.command(commands::Command::Commit, None, window, cx);
+        assert!(browser.pending_command.is_some());
+        browser.commit.update(cx, |editor, cx| {
+            editor.set_text("Changed during refresh", window, cx)
+        });
+    });
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        assert!(workspace.active_modal::<dialog::Dialog>(cx).is_some());
+        assert!(
+            !cx.global::<Registry>()
+                .test_requests
+                .iter()
+                .any(|request| matches!(request.operation, Operation::Commit(_)))
+        );
+    });
+    cx.dispatch_action(menu::Cancel);
+    cx.run_until_parked();
     browser.update_in(cx, |browser, window, cx| {
         window.focus(&browser.commit.focus_handle(cx), cx);
         browser
@@ -1419,12 +2835,16 @@ async fn exercise_panel(cx: &mut TestAppContext) -> Result<()> {
     cx.simulate_keystrokes("ctrl-enter");
     cx.run_until_parked();
     workspace.read_with(cx, |workspace, cx| {
-        assert!(workspace.active_modal::<dialog::Dialog>(cx).is_some());
+        assert!(workspace.active_modal::<dialog::Dialog>(cx).is_none());
+        assert!(cx.global::<Registry>().test_requests.iter().any(|request| {
+            matches!(&request.operation, Operation::Commit(options)
+                if options.message == "From editor" && options.renames.is_empty() && !options.update_after)
+        }));
     });
-    cx.dispatch_action(menu::Cancel);
-    cx.run_until_parked();
-    browser.read_with(cx, |browser, cx| {
-        assert_eq!(browser.commit.read(cx).text(cx), "From editor")
+    browser.update_in(cx, |browser, window, cx| {
+        assert!(browser.checked.is_empty());
+        browser.select_path(&path, cx);
+        window.focus(&browser.commit.focus_handle(cx), cx);
     });
     workspace.update_in(cx, |workspace, window, cx| {
         workspace.focus_panel::<SvnPanel>(window, cx);
@@ -1458,10 +2878,23 @@ async fn exercise_panel(cx: &mut TestAppContext) -> Result<()> {
     cx.simulate_keystrokes("ctrl-u");
     cx.run_until_parked();
     workspace.read_with(cx, |workspace, cx| {
-        assert!(workspace.active_modal::<dialog::Dialog>(cx).is_some());
+        assert!(workspace.active_modal::<dialog::Dialog>(cx).is_none());
+        assert_eq!(
+            cx.global::<Registry>()
+                .test_requests
+                .iter()
+                .filter(|request| matches!(
+                    request.operation,
+                    Operation::Update {
+                        revision: svn::Revision::Head,
+                        include_externals: false,
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
     });
-    cx.dispatch_action(menu::Cancel);
-    cx.run_until_parked();
     for context in [true, false, false] {
         comparison.update_in(cx, |view, window, cx| {
             view.toggle_display(context, window, cx)
@@ -1595,6 +3028,14 @@ async fn exercise_switch(cx: &mut TestAppContext) -> Result<()> {
         );
         assert_eq!(browser.tree.rows.len(), 1);
         assert_eq!(
+            browser
+                .tree
+                .detail_paths
+                .last()
+                .map(|row| row.title.as_str()),
+            Some("file-42.rs")
+        );
+        assert_eq!(
             browser.tree.rows.first().and_then(tree::Row::revision),
             Some(42)
         );
@@ -1647,7 +3088,7 @@ async fn exercise_switch(cx: &mut TestAppContext) -> Result<()> {
                 .tree
                 .rows
                 .iter()
-                .any(|row| row.title.starts_with("BASE · r3 "))
+                .any(|row| row.badge.starts_with("BASE · r3 "))
         );
         browser.filters.update(cx, |editor, cx| {
             editor.set_text("\"Details Subject\"", window, cx)

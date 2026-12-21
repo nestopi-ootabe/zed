@@ -285,23 +285,24 @@ pub struct Dock {
     _subscriptions: [Subscription; 2],
 }
 
-enum DockRestoreState {
-    Restoring { pending: Option<DockData> },
-    Finished,
+#[derive(Default)]
+struct DockRestoreState {
+    finished: bool,
+    pending: Option<DockData>,
+    late_panels: Vec<&'static str>,
 }
 
 impl DockRestoreState {
-    fn pending(&self) -> Option<&DockData> {
-        match self {
-            Self::Restoring { pending } => pending.as_ref(),
-            Self::Finished => None,
-        }
+    fn discard_pending(&mut self) {
+        self.pending = None;
     }
 
-    fn discard_pending(&mut self) {
-        if let Self::Restoring { pending } = self {
-            *pending = None;
-        }
+    fn expects(&self, data: &DockData) -> bool {
+        data.visible
+            && data
+                .active_panel
+                .as_deref()
+                .is_some_and(|name| self.late_panels.contains(&name))
     }
 }
 
@@ -446,7 +447,7 @@ impl Dock {
                 is_open: false,
                 focus_handle: focus_handle.clone(),
                 _subscriptions: [focus_subscription, zoom_subscription],
-                restoration: DockRestoreState::Restoring { pending: None },
+                restoration: DockRestoreState::default(),
                 zoom_layer_open: false,
                 modal_layer,
             }
@@ -815,32 +816,26 @@ impl Dock {
         index
     }
 
+    /// Keep a saved selection for a panel discovered after startup, until
+    /// the user changes this dock or a newer layout supersedes it.
+    pub fn expect_late_panel<T: Panel>(&mut self) {
+        if !self.restoration.late_panels.contains(&T::persistent_name()) {
+            self.restoration.late_panels.push(T::persistent_name());
+        }
+    }
+
     pub(crate) fn restore_serialized_state(
         &mut self,
         serialized: DockData,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match &mut self.restoration {
-            DockRestoreState::Restoring { pending } => {
-                *pending = Some(serialized);
-                self.replay_pending_serialized_state(window, cx);
-            }
-            DockRestoreState::Finished => {
-                let active_panel_missing = serialized
-                    .active_panel
-                    .as_deref()
-                    .filter(|_| serialized.visible)
-                    .is_some_and(|name| self.panel_index_for_persistent_name(name, cx).is_none());
-                if !active_panel_missing {
-                    self.apply_serialized_state(&serialized, window, cx);
-                }
-            }
-        }
+        self.restoration.pending = Some(serialized);
+        self.replay_pending_serialized_state(window, cx);
     }
 
     fn replay_pending_serialized_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(serialized) = self.restoration.pending().cloned() else {
+        let Some(serialized) = self.restoration.pending.clone() else {
             return;
         };
         let waiting_for_active_panel = serialized
@@ -849,7 +844,14 @@ impl Dock {
             .filter(|_| serialized.visible)
             .is_some_and(|name| self.panel_index_for_persistent_name(name, cx).is_none());
         if waiting_for_active_panel {
-            self.set_open_internal(serialized.visible, window, cx);
+            if self.restoration.expects(&serialized) {
+                return;
+            }
+            if !self.restoration.finished {
+                self.set_open_internal(serialized.visible, window, cx);
+            } else {
+                self.restoration.discard_pending();
+            }
         } else {
             self.apply_serialized_state(&serialized, window, cx);
             self.restoration.discard_pending();
@@ -879,7 +881,15 @@ impl Dock {
     }
 
     pub(crate) fn finish_restoration(&mut self) {
-        self.restoration = DockRestoreState::Finished;
+        self.restoration.finished = true;
+        if !self
+            .restoration
+            .pending
+            .as_ref()
+            .is_some_and(|data| self.restoration.expects(data))
+        {
+            self.restoration.discard_pending();
+        }
     }
 
     pub fn remove_panel<T: Panel>(

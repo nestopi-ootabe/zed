@@ -131,10 +131,21 @@ impl Copy<'_> {
     }
 
     fn update(&self, revision: Revision) -> Result<()> {
+        let approved = if let Revision::Number(number) = revision {
+            let Reply::UpdatePreview { fingerprint, .. } =
+                self.run(Operation::PreviewUpdate { revision: number }, vec![])?
+            else {
+                bail!("Missing update preview")
+            };
+            Some(fingerprint)
+        } else {
+            None
+        };
         self.run(
             Operation::Update {
                 revision,
                 include_externals: false,
+                approved,
             },
             vec![],
         )?;
@@ -359,6 +370,7 @@ fn authenticated_checkout_and_commit_do_not_store_session_credentials() -> Resul
             Operation::Update {
                 revision: Revision::Head,
                 include_externals: true,
+                approved: None,
             }
         } else {
             Operation::Checkout {
@@ -767,11 +779,9 @@ fn changes_limit_large_unversioned_trees_but_review_all_selected_children() -> R
         .into_iter()
         .find(|entry| entry.path == folder)
         .context("Missing unversioned directory")?;
-    assert!(
-        parent
-            .omitted_children
-            .as_deref()
-            .is_some_and(|message| message.contains("1000"))
+    assert_eq!(
+        parent.omitted_children,
+        Some(svn::OmittedChildren::Limit(1000))
     );
     let Reply::Expanded(selected) = copy.run(Operation::ExpandSelection, vec![parent])? else {
         bail!("No expanded selection")
@@ -1159,6 +1169,63 @@ fn bulk_lock_and_unlock_validate_each_token_before_releasing() -> Result<()> {
 }
 
 #[test]
+fn failed_discard_backup_requires_confirmation_for_unchanged_targets() -> Result<()> {
+    let project = Project::new()?;
+    let copy = project.checkout("copy", "")?;
+    let path = copy.root.join("asset.bin");
+    fs::write(&path, "base")?;
+    copy.commit(copy.status(false)?.entries)?;
+    fs::write(&path, "changes")?;
+    let storage = project.directory.path().join("storage");
+    fs::create_dir_all(&storage)?;
+    fs::write(storage.join("stashes"), "blocked")?;
+    let changes = copy.status(false)?.entries;
+    assert!(copy.stash(changes.clone()).is_err());
+    let Reply::DiscardBackupFailed {
+        error,
+        selection,
+        fingerprint,
+    } = copy.run(Operation::Revert { unlock: false }, changes)?
+    else {
+        bail!("Expected a backup warning");
+    };
+    assert!(!error.is_empty());
+    assert_eq!(fs::read_to_string(&path)?, "changes");
+    let retry = Operation::DiscardWithoutBackup {
+        unlock: false,
+        fingerprint,
+    };
+    fs::write(&path, "new contents")?;
+    assert!(copy.run(retry, copy.status(false)?.entries).is_err());
+    assert_eq!(fs::read_to_string(&path)?, "new contents");
+    assert!(
+        copy.run(Operation::Revert { unlock: false }, selection)
+            .is_err()
+    );
+    let Reply::DiscardBackupFailed {
+        selection,
+        fingerprint,
+        ..
+    } = copy.run(
+        Operation::Revert { unlock: false },
+        copy.status(false)?.entries,
+    )?
+    else {
+        bail!("Expected another backup warning");
+    };
+    copy.run(
+        Operation::DiscardWithoutBackup {
+            unlock: false,
+            fingerprint,
+        },
+        selection,
+    )?;
+    assert_eq!(fs::read_to_string(&path)?, "base");
+    assert!(copy.status(false)?.entries.is_empty());
+    Ok(())
+}
+
+#[test]
 fn release_after_stash_checks_local_tokens_before_touching_files() -> Result<()> {
     let project = Project::new()?;
     let copy = project.checkout("copy", "")?;
@@ -1399,6 +1466,74 @@ fn log_blame_restore_hunks_and_properties() -> Result<()> {
     assert!(!directory.join("later.txt").exists());
     assert_eq!(copy.file(file, false)?.revision, 2);
     assert_eq!(copy.stashes()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn folder_ignore_diff_tracks_working_copy_and_log() -> Result<()> {
+    let project = Project::new()?;
+    let copy = project.checkout("wc", "")?;
+    let directory = copy.root.join("Game");
+    fs::create_dir(&directory)?;
+    let child = directory.join("readme");
+    fs::write(&child, "first")?;
+    copy.commit(copy.status(false)?.entries)?;
+    copy.update(Revision::Head)?;
+    let original = b"*.sln\nIntermediate\nSaved\nBinaries\n".to_vec();
+    let revised = b"*.sln\nBinaries\nIntermediate\nSaved\n".to_vec();
+    let set = |path: &str, expected, value| {
+        copy.run(
+            Operation::SetProperty {
+                name: "svn:ignore".into(),
+                expected,
+                value,
+            },
+            vec![copy.file(path, false)?],
+        )
+    };
+    set("Game", None, Some(original.clone()))?;
+    copy.commit(vec![copy.change("Game")?])?;
+    copy.update(Revision::Head)?;
+    set("Game", Some(original.clone()), Some(revised.clone()))?;
+    set("", None, Some(original.clone()))?;
+    fs::write(&child, "second")?;
+    let entry = copy.change("Game")?;
+    assert!(entry.directory && entry.properties.changed());
+    let working = copy.diff(Comparison::Working(directory))?;
+    assert!(working.before.is_none() && working.after.is_none());
+    assert_eq!(working.old_properties.get("svn:ignore"), Some(&original));
+    assert_eq!(working.new_properties.get("svn:ignore"), Some(&revised));
+    let root = copy.diff(Comparison::Working(copy.root.clone()))?;
+    assert!(root.old_properties.is_empty());
+    assert_eq!(root.new_properties.get("svn:ignore"), Some(&original));
+    copy.commit(copy.status(false)?.entries)?;
+    let Reply::Log { entries, .. } = copy.run(
+        Operation::Log {
+            path: None,
+            start: Revision::Head,
+            limit: 1,
+        },
+        vec![],
+    )?
+    else {
+        bail!("No log")
+    };
+    let entry = entries.first().context("Missing revision")?;
+    for (name, expected) in [("/Game", working), ("/", root)] {
+        let path = entry
+            .paths
+            .iter()
+            .find(|path| path.path == name)
+            .with_context(|| format!("Missing directory modification for {name}"))?;
+        assert!(path.directory);
+        let historical = copy.diff(Comparison::Historical {
+            path: path.clone(),
+            revision: entry.revision,
+        })?;
+        assert!(historical.before.is_none() && historical.after.is_none());
+        assert_eq!(historical.old_properties, expected.old_properties);
+        assert_eq!(historical.new_properties, expected.new_properties);
+    }
     Ok(())
 }
 
@@ -1822,6 +1957,13 @@ fn replacement_of_directory_is_rejected_without_changing_scheduling() -> Result<
     )?;
     let replacement = copy.change("folder")?;
     assert_eq!(replacement.state, State::Replaced);
+    assert!(
+        copy.run(
+            Operation::Stash(StashAction::Preview),
+            vec![replacement.clone()]
+        )
+        .is_err()
+    );
     assert!(copy.stash(vec![replacement.clone()]).is_err());
     assert!(
         copy.run(Operation::Unstage, vec![replacement.clone()])
@@ -1854,6 +1996,7 @@ fn unstage_replacement_and_recover_interrupted_stash() -> Result<()> {
     assert_eq!(fs::read_to_string(&file)?, "replacement");
     let stashes = copy.stashes()?;
     let stash = stashes.first().context("Missing backup")?;
+    assert!(!stash.manual);
     assert_eq!(
         stash.items.first().context("Missing replacement")?.state,
         State::Modified
@@ -2085,6 +2228,205 @@ fn stash_partial_conflict_and_versioned_collision() -> Result<()> {
 }
 
 #[test]
+fn move_properties_are_combined_only_if_both_edits_survive() -> Result<()> {
+    let project = Project::new()?;
+    let copy = project.checkout("properties", "")?;
+    let set = |name: &str, key: &str, before: Option<&str>, after: Option<&str>| -> Result<()> {
+        copy.run(
+            Operation::SetProperty {
+                name: key.into(),
+                expected: before.map(|value| value.as_bytes().to_vec()),
+                value: after.map(|value| value.as_bytes().to_vec()),
+            },
+            vec![copy.file(name, false)?],
+        )?;
+        Ok(())
+    };
+    let old = copy.root.join("before");
+    let new = copy.root.join("after");
+    fs::write(&old, "base")?;
+    copy.commit(vec![copy.change("before")?])?;
+    set("before", "remove", None, Some("base"))?;
+    set("before", "keep", None, Some("base"))?;
+    copy.commit(vec![copy.change("before")?])?;
+    set("before", "remove", Some("base"), None)?;
+    set("before", "source", None, Some("from"))?;
+    fs::rename(&old, &new)?;
+    copy.run(
+        Operation::Stage { renames: vec![] },
+        vec![copy.change("after")?],
+    )?;
+    set("after", "destination", None, Some("to"))?;
+    set("after", "source", None, Some("different"))?;
+    fs::write(copy.root.join("extra"), "do not add on failure")?;
+    let plan = || -> Result<(Vec<Entry>, Vec<RenamePair>)> {
+        let selection = copy.status(false)?.entries;
+        let Reply::Candidates(pairs) = copy.run(
+            Operation::RenameCandidates { staging: true },
+            selection.clone(),
+        )?
+        else {
+            bail!("Missing candidates")
+        };
+        assert_eq!(pairs.len(), 1);
+        assert!(
+            pairs
+                .first()
+                .is_some_and(|pair| pair.exact() && pair.recommended)
+        );
+        Ok((selection, pairs))
+    };
+    let (selection, renames) = plan()?;
+    let error = copy
+        .run(Operation::Stage { renames }, selection)
+        .expect_err("Lost conflicting property");
+    assert!(
+        error.to_string().contains("Conflicting property source"),
+        "{error:#}"
+    );
+    assert_eq!(copy.change("extra")?.state, State::Unversioned);
+    set("after", "source", Some("different"), None)?;
+    set("after", "remove", None, Some("base"))?;
+    let (selection, renames) = plan()?;
+    assert!(copy.run(Operation::Stage { renames }, selection).is_err());
+    set("after", "remove", Some("base"), None)?;
+    let (selection, renames) = plan()?;
+    set("after", "destination", Some("to"), Some("revised"))?;
+    assert!(copy.run(Operation::Stage { renames }, selection).is_err());
+    assert_eq!(copy.change("extra")?.state, State::Unversioned);
+    let (selection, renames) = plan()?;
+    copy.run(
+        Operation::Commit(CommitOptions {
+            renames,
+            message: "Preserve both sides".into(),
+            ..Default::default()
+        }),
+        selection,
+    )?;
+    let second = project.checkout("verify", "")?;
+    let Reply::Inspect { properties, .. } = second.run(
+        Operation::Inspect {
+            path: second.root.join("after"),
+            remote: false,
+        },
+        vec![],
+    )?
+    else {
+        bail!("No properties")
+    };
+    assert_eq!(
+        properties.get("source").map(Vec::as_slice),
+        Some(b"from".as_slice())
+    );
+    assert_eq!(
+        properties.get("destination").map(Vec::as_slice),
+        Some(b"revised".as_slice())
+    );
+    assert_eq!(
+        properties.get("keep").map(Vec::as_slice),
+        Some(b"base".as_slice())
+    );
+    assert!(!properties.contains_key("remove"));
+    Ok(())
+}
+
+#[test]
+fn move_candidates_are_unique_and_prioritize_similar_matching_names() -> Result<()> {
+    let project = Project::new()?;
+    let copy = project.checkout("choices", "")?;
+    for name in ["a", "b"] {
+        fs::write(copy.root.join(name), "duplicate")?;
+    }
+    fs::create_dir(copy.root.join("old"))?;
+    fs::write(copy.root.join("old/same.txt"), "one\ntwo\nthree\nfour\n")?;
+    copy.commit(copy.status(false)?.entries)?;
+    for name in ["a", "b", "old/same.txt"] {
+        fs::remove_file(copy.root.join(name))?;
+    }
+    fs::write(copy.root.join("c"), "duplicate")?;
+    fs::write(copy.root.join("same.txt"), "one\ntwo\nthree\nedit\n")?;
+    fs::write(copy.root.join("different.txt"), "two\none\nthree\nfour\n")?;
+    let selection = copy.status(false)?.entries;
+    for staging in [false, true] {
+        let Reply::Candidates(pairs) =
+            copy.run(Operation::RenameCandidates { staging }, selection.clone())?
+        else {
+            bail!("Missing candidates")
+        };
+        let [first, second, matching, similar] = pairs.as_slice() else {
+            bail!("Unexpected candidates {pairs:?}")
+        };
+        assert!(first.exact() && second.exact());
+        assert!(!first.recommended && !second.recommended);
+        assert!(matching.same_name() && !matching.recommended);
+        assert_eq!(matching.similarity, 75);
+        assert_eq!(similar.similarity, 100);
+        assert!(!similar.exact());
+        assert_eq!(similar.recommended, !staging);
+        assert!(
+            copy.run(
+                Operation::Stage {
+                    renames: vec![first.clone(), second.clone()]
+                },
+                selection.clone()
+            )
+            .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn automatic_scheduling_rechecks_other_matches() -> Result<()> {
+    let project = Project::new()?;
+    let copy = project.checkout("fresh-move", "")?;
+    let source = copy.root.join("before.txt");
+    let destination = copy.root.join("after.txt");
+    fs::write(&source, "same\n")?;
+    copy.commit(copy.status(false)?.entries)?;
+    fs::rename(&source, &destination)?;
+    let selection = copy.status(false)?.entries;
+    let Reply::Candidates(pairs) = copy.run(
+        Operation::RenameCandidates { staging: true },
+        selection.clone(),
+    )?
+    else {
+        bail!("Expected a move")
+    };
+    assert!(matches!(pairs.as_slice(), [pair] if pair.recommended && pair.exact()));
+    let automatic = Operation::StageExactMoves { renames: pairs };
+    fs::create_dir(copy.root.join("new"))?;
+    let duplicate = copy.root.join("new/another.txt");
+    fs::write(&duplicate, "same\n")?;
+    assert!(copy.run(automatic.clone(), selection.clone()).is_err());
+    assert_eq!(copy.change("before.txt")?.state, State::Missing);
+    assert_eq!(copy.change("after.txt")?.state, State::Unversioned);
+    fs::write(duplicate, "different\n")?;
+    copy.run(automatic, selection)?;
+    assert_eq!(copy.change("after.txt")?.moved_from.as_ref(), Some(&source));
+    Ok(())
+}
+
+#[test]
+fn numeric_update_detects_oversized_local_changes_before_backup() -> Result<()> {
+    let project = Project::new()?;
+    let copy = project.checkout("size", "")?;
+    let path = copy.root.join("large.bin");
+    fs::write(&path, "base")?;
+    copy.commit(copy.status(false)?.entries)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)?
+        .set_len(512 * 1024 * 1024 + 1)?;
+    let error = copy
+        .run(Operation::PreviewUpdate { revision: 1 }, vec![])
+        .expect_err("oversized backup");
+    assert!(error.to_string().contains("512 MiB"), "{error:#}");
+    assert!(copy.stashes()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn detects_edited_renames_validates_hashes_and_preserves_added_properties() -> Result<()> {
     let project = Project::new()?;
     let copy = project.checkout("moves", "")?;
@@ -2271,6 +2613,8 @@ fn branch_merge_preview_and_commit_tracking() -> Result<()> {
     fs::create_dir(root.root.join("branches"))?;
     fs::write(root.root.join("trunk/a.txt"), "one\n")?;
     fs::write(root.root.join("trunk/recreated.txt"), "saved")?;
+    fs::create_dir_all(root.root.join("trunk/old/nested"))?;
+    fs::write(root.root.join("trunk/old/nested/file.txt"), "removed")?;
     root.commit(root.status(false)?.entries)?;
     let source = format!("{}/trunk", project.url);
     let destination = format!("{}/branches/work", project.url);
@@ -2286,7 +2630,8 @@ fn branch_merge_preview_and_commit_tracking() -> Result<()> {
     let trunk = project.checkout("trunk", "/trunk")?;
     let branch = project.checkout("work", "/branches/work")?;
     fs::write(branch.root.join("a.txt"), "two\n")?;
-    branch.commit(vec![branch.change("a.txt")?])?;
+    branch.run(Operation::Delete, vec![branch.file("old", false)?])?;
+    branch.commit(branch.status(false)?.entries)?;
     trunk.update(Revision::Head)?;
     let preview = Operation::PreviewMerge {
         source: destination,
@@ -2295,18 +2640,50 @@ fn branch_merge_preview_and_commit_tracking() -> Result<()> {
         bail!("No merge preview")
     };
     assert!(plan.conflicts.is_empty());
-    assert!(plan.changes.contains(&trunk.root.join("a.txt")));
+    assert_eq!(plan.destination, format!("{}/trunk", project.url));
+    assert_eq!(
+        plan.destination_revision,
+        trunk.status(false)?.info.revision
+    );
+    assert_eq!(
+        plan.changes.get(&trunk.root.join("a.txt")),
+        Some(&State::Modified)
+    );
     assert_eq!(fs::read_to_string(trunk.root.join("a.txt"))?, "one\n");
     fs::write(trunk.root.join("a.txt"), "local\n")?;
-    assert!(trunk.run(Operation::Merge(plan), vec![]).is_err());
+    let error = trunk
+        .run(Operation::Merge(plan), vec![])
+        .expect_err("dirty merge target");
+    assert!(error.to_string().contains("preview the merge again"));
     fs::write(trunk.root.join("a.txt"), "one\n")?;
     let Reply::Merge(plan) = trunk.run(preview, vec![])? else {
         bail!("No second preview")
     };
-    trunk.run(Operation::Merge(plan), vec![])?;
+    let Reply::Merged {
+        message: report,
+        paths,
+    } = trunk.run(Operation::Merge(plan), vec![])?
+    else {
+        bail!("Missing merge result");
+    };
+    assert!(
+        report.contains("5 changed · 0 conflicts · 0 skipped"),
+        "{report}"
+    );
+    assert_eq!(
+        paths,
+        std::collections::BTreeSet::from([
+            trunk.root.clone(),
+            trunk.root.join("a.txt"),
+            trunk.root.join("old"),
+            trunk.root.join("old/nested"),
+            trunk.root.join("old/nested/file.txt"),
+        ])
+    );
     assert_eq!(fs::read_to_string(trunk.root.join("a.txt"))?, "two\n");
     assert!(trunk.commit(vec![trunk.change("a.txt")?]).is_err());
     let reviewed = trunk.status(false)?.entries;
+    assert!(reviewed.iter().all(|entry| paths.contains(&entry.path)));
     let file = "recreated.txt";
     trunk.run(Operation::Delete, vec![trunk.file(file, false)?])?;
     fs::write(trunk.root.join(file), "edits")?;
@@ -2318,6 +2695,7 @@ fn branch_merge_preview_and_commit_tracking() -> Result<()> {
     trunk.run(Operation::Unstage, vec![trunk.change(file)?])?;
     assert!(trunk.status(false)?.entries.is_empty());
     let verified = project.checkout("merged", "/trunk")?;
+    assert!(!verified.root.join("old").exists());
     assert_eq!(fs::read_to_string(verified.root.join(file))?, "saved");
     let invalid = Operation::PreviewMerge {
         source: "https://invalid.invalid/project".into(),
@@ -2414,6 +2792,61 @@ fn numbered_update_rejects_a_file_replacing_a_folder_with_local_children() -> Re
 }
 
 #[test]
+fn resolve_sides_reject_property_tree_and_combined_conflicts() -> Result<()> {
+    let project = Project::new()?;
+    let mine = project.checkout("mine", "")?;
+    for name in ["property", "combined", "tree"] {
+        fs::write(mine.root.join(name), "base\n")?;
+    }
+    fs::create_dir(mine.root.join("folder"))?;
+    fs::write(mine.root.join("folder/file"), "base")?;
+    mine.commit(mine.status(false)?.entries)?;
+    let theirs = project.checkout("theirs", "")?;
+    for (copy, value) in [(&mine, "mine"), (&theirs, "theirs")] {
+        for name in ["property", "combined", "folder"] {
+            copy.run(
+                Operation::SetProperty {
+                    name: "custom".into(),
+                    expected: None,
+                    value: Some(value.as_bytes().to_vec()),
+                },
+                vec![copy.file(name, false)?],
+            )?;
+        }
+        fs::write(copy.root.join("combined"), format!("{value}\n"))?;
+    }
+    fs::write(mine.root.join("tree"), "local edit\n")?;
+    theirs.run(Operation::Delete, vec![theirs.file("tree", false)?])?;
+    theirs.commit(theirs.status(false)?.entries)?;
+    mine.update(Revision::Head)?;
+    fs::write(mine.root.join("folder/file"), "local")?;
+    let child = mine.change("folder/file")?;
+    assert!(
+        mine.run(Operation::Stash(StashAction::Preview), vec![child.clone()])
+            .is_err()
+    );
+    assert!(mine.stash(vec![child]).is_err());
+    assert_eq!(fs::read_to_string(mine.root.join("folder/file"))?, "local");
+    for (name, kind) in [
+        ("property", ConflictKind::Property),
+        ("combined", ConflictKind::Multiple),
+        ("tree", ConflictKind::Tree),
+    ] {
+        let entry = mine.change(name)?;
+        assert_eq!(entry.conflict, Some(kind), "{name}");
+        let before = fs::read(&entry.path)?;
+        for choice in [Resolution::Mine, Resolution::Theirs] {
+            assert!(
+                mine.run(Operation::Resolve(choice), vec![entry.clone()])
+                    .is_err()
+            );
+            assert_eq!(fs::read(&entry.path)?, before);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn conflict_resolution_and_update_to_revision() -> Result<()> {
     let project = Project::new()?;
     let a = project.checkout("a", "")?;
@@ -2427,12 +2860,40 @@ fn conflict_resolution_and_update_to_revision() -> Result<()> {
     fs::write(&path, "mine\n")?;
     a.update(Revision::Head)?;
     let conflict = a.change(file)?;
-    assert!(conflict.conflicted);
+    assert_eq!(conflict.conflict, Some(ConflictKind::Text));
     assert!(a.commit(vec![conflict.clone()]).is_err());
+    let preview = Operation::PreviewUpdate { revision: 1 };
+    assert!(!preview.mutates());
+    assert!(a.run(preview.clone(), vec![]).is_err());
     a.run(Operation::Resolve(Resolution::Mine), vec![conflict])?;
     assert_eq!(fs::read_to_string(&path)?, "mine\n");
-    assert!(!a.change(file)?.conflicted);
+    assert!(a.change(file)?.conflict.is_none());
     fs::write(a.root.join("notes.txt"), "unversioned")?;
+    let previous = a.stashes()?.len();
+    let Reply::UpdatePreview {
+        revision: 1,
+        changes: 1,
+        fingerprint,
+    } = a.run(preview, vec![])?
+    else {
+        bail!("Expected one local change");
+    };
+    assert_eq!(a.stashes()?.len(), previous);
+    assert_eq!(fs::read_to_string(&path)?, "mine\n");
+    fs::write(&path, "late\n")?;
+    assert!(
+        a.run(
+            Operation::Update {
+                revision: Revision::Number(1),
+                include_externals: false,
+                approved: Some(fingerprint)
+            },
+            vec![]
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read_to_string(&path)?, "late\n");
+    assert_eq!(a.stashes()?.len(), previous);
     a.update(Revision::Number(1))?;
     assert_eq!(fs::read_to_string(&path)?, "base\n");
     assert_eq!(fs::read_to_string(a.root.join("notes.txt"))?, "unversioned");
@@ -2952,6 +3413,49 @@ fn restore_stops_before_writing_when_another_file_cannot_be_deleted() -> Result<
 }
 
 #[test]
+fn partial_folder_deletions_and_backup_retention() -> Result<()> {
+    let project = Project::new()?;
+    let copy = project.checkout("partial", "")?;
+    fs::create_dir(copy.root.join("old"))?;
+    fs::write(copy.root.join("old/a"), "a")?;
+    fs::write(copy.root.join("old/b"), "b")?;
+    copy.commit(copy.status(false)?.entries)?;
+    copy.update(Revision::Head)?;
+    copy.run(Operation::Delete, vec![copy.file("old", false)?])?;
+    let id = copy.stash(copy.status(false)?.entries)?;
+    let apply = |id: String, paths: Vec<PathBuf>| {
+        copy.run(
+            Operation::Stash(StashAction::Apply {
+                id,
+                paths,
+                copy_sources: Default::default(),
+                remove_after: true,
+            }),
+            vec![],
+        )
+    };
+    assert!(apply(id.clone(), vec!["old".into(), "old/a".into()]).is_err());
+    assert!(copy.status(false)?.entries.is_empty());
+    apply(id, vec!["old/a".into()])?;
+    assert_eq!(copy.change("old/a")?.state, State::Deleted);
+    assert_eq!(fs::read_to_string(copy.root.join("old/b"))?, "b");
+    assert_eq!(copy.stashes()?.len(), 1);
+    copy.run(
+        Operation::Revert { unlock: false },
+        copy.status(false)?.entries,
+    )?;
+    let backup = copy
+        .stashes()?
+        .into_iter()
+        .find(|stash| !stash.manual)
+        .context("Missing automatic backup")?;
+    apply(backup.id, Vec::new())?;
+    assert_eq!(copy.stashes()?.len(), 2);
+    assert_eq!(copy.change("old/a")?.state, State::Deleted);
+    Ok(())
+}
+
+#[test]
 fn partial_stash_application_includes_required_added_parent_and_retains_stash() -> Result<()> {
     let project = Project::new()?;
     let copy = project.checkout("wc", "")?;
@@ -3004,6 +3508,44 @@ fn unstage_deleted_tree_and_commit_missing_tree() -> Result<()> {
     assert!(copy.status(false)?.entries.is_empty());
     let second = project.checkout("second", "")?;
     assert!(!second.root.join("folder").exists());
+    Ok(())
+}
+
+#[test]
+fn two_moves_from_a_deleted_parent_keep_their_history() -> Result<()> {
+    let project = Project::new()?;
+    let copy = project.checkout("deleted", "")?;
+    fs::create_dir_all(copy.root.join("old/nested"))?;
+    for name in ["first", "second", "deleted"] {
+        fs::write(copy.root.join("old/nested").join(name), name)?;
+    }
+    copy.commit(copy.status(false)?.entries)?;
+    copy.update(Revision::Head)?;
+    copy.run(Operation::Delete, vec![copy.file("old", false)?])?;
+    for name in ["first", "second"] {
+        fs::write(copy.root.join(name), name)?;
+    }
+    let selection = copy.status(false)?.entries;
+    let Reply::Candidates(renames) = copy.run(
+        Operation::RenameCandidates { staging: true },
+        selection.clone(),
+    )?
+    else {
+        bail!("No suggestions for deleted parent")
+    };
+    assert_eq!(renames.len(), 2);
+    copy.run(Operation::Stage { renames }, selection)?;
+    assert!(!copy.root.join("old").exists());
+    assert_eq!(copy.change("old")?.state, State::Deleted);
+    for name in ["first", "second"] {
+        assert!(copy.change(name)?.copied);
+    }
+    copy.commit(copy.status(false)?.entries)?;
+    let verify = project.checkout("checked", "")?;
+    assert!(!verify.root.join("old").exists());
+    for name in ["first", "second"] {
+        assert_eq!(fs::read_to_string(verify.root.join(name))?, name);
+    }
     Ok(())
 }
 

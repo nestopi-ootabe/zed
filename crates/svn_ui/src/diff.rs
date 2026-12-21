@@ -1,19 +1,16 @@
 use crate::{dialog::Form, *};
 use anyhow::{Context as _, Result, ensure};
-use editor::{
-    EditorSettings, HiddenUnstagedDiffHunkRenderer, MultiBuffer, SelectionEffects,
-    SplittableEditor, scroll::Autoscroll,
-};
+use editor::{EditorSettings, MultiBuffer, SelectionEffects, SplittableEditor, scroll::Autoscroll};
 use git_ui_core::file_diff_view::build_buffer_diff;
-use gpui::{EventEmitter, FocusHandle, Focusable, ObjectFit, RenderImage, img};
-use language::{Buffer, Capability, OffsetRangeExt as _, Point};
-use std::{
-    collections::BTreeSet,
-    io::{Cursor, Write},
-    sync::Arc,
+use gpui::{
+    EventEmitter, FocusHandle, Focusable, ListHorizontalSizingBehavior, ObjectFit, RenderImage,
+    img, uniform_list,
 };
+use language::{Buffer, Capability, OffsetRangeExt as _, Point};
+use std::{collections::BTreeSet, io::Cursor, ops::Range, sync::Arc};
 use svn::{Annotation, Document, Operation};
 use ui::prelude::*;
+use unicode_width::UnicodeWidthStr;
 use workspace::{Item, item::ItemEvent, searchable::SearchableItemHandle};
 
 #[derive(Default)]
@@ -145,6 +142,32 @@ struct Pictures {
     difference: Option<Arc<RenderImage>>,
 }
 
+impl Pictures {
+    fn maximum_size(&self) -> gpui::Size<f32> {
+        let mut size = gpui::size(1.0_f32, 1.0_f32);
+        for image in self.old.iter().chain(&self.new) {
+            let pixels = image.size(0);
+            size.width = size.width.max(pixels.width.0 as f32);
+            size.height = size.height.max(pixels.height.0 as f32);
+        }
+        size
+    }
+
+    fn scaled_image(&self, image: &Arc<RenderImage>, scale: f32) -> gpui::Img {
+        let maximum = self.maximum_size();
+        let pixels = image.size(0);
+        let width = pixels.width.0 as f32;
+        let height = pixels.height.0 as f32;
+        // Give both images the same fit factor even when their aspect ratios differ.
+        img(image.clone())
+            .w(gpui::relative(width / maximum.width))
+            .h(gpui::relative(height / maximum.height))
+            .max_w(px(width / scale))
+            .max_h(px(height / scale))
+            .object_fit(ObjectFit::Contain)
+    }
+}
+
 enum Preview {
     Text(Text),
     Image(Pictures),
@@ -154,7 +177,7 @@ enum Preview {
 struct Prepared {
     preview: Preview,
     info: String,
-    properties: String,
+    properties: PropertyDiff,
 }
 
 fn description(bytes: &[u8], file: &svn::TextFile) -> String {
@@ -200,40 +223,175 @@ fn extension(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-fn spreadsheet(path: &Path) -> bool {
-    matches!(extension(path).as_str(), "xls" | "xlsx" | "xlsb" | "xlsm")
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PropertyLine {
+    Heading(&'static str),
+    Context,
+    Added,
+    Removed,
 }
 
-fn property_changes(diff: &svn::Diff) -> String {
-    let keys = diff
-        .old_properties
-        .keys()
-        .chain(diff.new_properties.keys())
-        .collect::<BTreeSet<_>>();
-    let mut detail = String::new();
-    for name in keys {
-        let old = diff.old_properties.get(name);
-        let new = diff.new_properties.get(name);
-        if old == new {
-            continue;
+#[derive(Default)]
+struct PropertyDiff {
+    count: usize,
+    rows: Vec<(PropertyLine, SharedString)>,
+    widest: usize,
+}
+
+impl PropertyDiff {
+    fn new(diff: &svn::Diff) -> Self {
+        let keys = diff
+            .old_properties
+            .keys()
+            .chain(diff.new_properties.keys())
+            .collect::<BTreeSet<_>>();
+        let mut changes = Self::default();
+        for name in keys {
+            let old = diff.old_properties.get(name).map(Vec::as_slice);
+            let new = diff.new_properties.get(name).map(Vec::as_slice);
+            if old == new {
+                continue;
+            }
+            let status = if old.is_none() {
+                "Added"
+            } else if new.is_none() {
+                "Deleted"
+            } else {
+                "Modified"
+            };
+            changes.count += 1;
+            changes
+                .rows
+                .push((PropertyLine::Heading(status), name.clone().into()));
+            changes.append_value(old, new);
         }
-        let display = |value: Option<&Vec<u8>>| {
-            value.map_or_else(
-                || "(absent)".into(),
-                |bytes| String::from_utf8_lossy(bytes).into_owned(),
-            )
-        };
-        detail.push_str(&format!(
-            "{name}\n− {}\n+ {}\n\n",
-            display(old),
-            display(new)
-        ));
+        changes.widest = changes
+            .rows
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, (kind, text))| {
+                let prefix = match kind {
+                    PropertyLine::Heading(status) => status.len() + 2,
+                    _ => 2,
+                };
+                prefix + text.width()
+            })
+            .map_or(0, |(index, _)| index);
+        changes
     }
-    detail
+
+    fn append_value(&mut self, old: Option<&[u8]>, new: Option<&[u8]>) {
+        fn text(value: Option<&[u8]>) -> Option<&str> {
+            std::str::from_utf8(value.unwrap_or_default())
+                .ok()
+                .filter(|text| !text.contains('\0'))
+        }
+        let (Some(before), Some(after)) = (text(old), text(new)) else {
+            for (kind, value) in [(PropertyLine::Removed, old), (PropertyLine::Added, new)] {
+                if let Some(bytes) = value {
+                    self.rows
+                        .push((kind, format!("Binary value · {} B", bytes.len()).into()));
+                }
+            }
+            return;
+        };
+        if before.is_empty() && after.is_empty() {
+            self.rows.push((
+                if old.is_none() {
+                    PropertyLine::Added
+                } else {
+                    PropertyLine::Removed
+                },
+                "(empty value)".into(),
+            ));
+            return;
+        }
+        let show_endings = !before.is_empty()
+            && !after.is_empty()
+            && (before.ends_with('\n') != after.ends_with('\n')
+                || before.contains('\r')
+                || after.contains('\r'));
+        let mut left = before.split_inclusive('\n');
+        let mut right = after.split_inclusive('\n');
+        let mut previous_end = 0;
+        let mut push = |kind, line: &str| {
+            let (content, ending) = if let Some(content) = line.strip_suffix("\r\n") {
+                (content, "CRLF")
+            } else if let Some(content) = line.strip_suffix('\n') {
+                (content, "LF")
+            } else {
+                (line, "No newline")
+            };
+            let mut content = content.replace('\r', "␍");
+            if show_endings && kind != PropertyLine::Context {
+                content.push_str(&format!("  [{ending}]"));
+            }
+            self.rows.push((kind, content.into()));
+        };
+        for (removed, added) in buffer_diff::changed_row_ranges(before, after) {
+            let context = removed.start.saturating_sub(previous_end) as usize;
+            for (line, _) in left.by_ref().take(context).zip(right.by_ref()) {
+                push(PropertyLine::Context, line);
+            }
+            for line in left.by_ref().take(removed.len()) {
+                push(PropertyLine::Removed, line);
+            }
+            for line in right.by_ref().take(added.len()) {
+                push(PropertyLine::Added, line);
+            }
+            previous_end = removed.end;
+        }
+        for line in right {
+            push(PropertyLine::Context, line);
+        }
+    }
+
+    fn detail(&self) -> String {
+        let mut text = String::new();
+        for (kind, value) in &self.rows {
+            match kind {
+                PropertyLine::Heading(status) => {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(&format!("{value} · {status}"));
+                }
+                PropertyLine::Context => text.push_str(&format!("  {value}")),
+                PropertyLine::Added => text.push_str(&format!("+ {value}")),
+                PropertyLine::Removed => text.push_str(&format!("- {value}")),
+            }
+            text.push('\n');
+        }
+        text
+    }
 }
 
-fn prepare(diff: &svn::Diff, options: ViewOptions) -> Result<Prepared> {
-    let properties = property_changes(diff);
+fn fallback(diff: &svn::Diff, properties: PropertyDiff, reason: &str) -> Prepared {
+    let size = |file: Option<&[u8]>| {
+        file.map(|bytes| format!("{} B", bytes.len()))
+            .unwrap_or_else(|| "Absent".into())
+    };
+    let left = diff.before.as_deref();
+    let right = diff.after.as_deref();
+    let info = if left.is_none() && right.is_none() {
+        "Folder properties".into()
+    } else {
+        let state = if left == right {
+            "Unchanged"
+        } else {
+            "Changed"
+        };
+        format!("{reason} · {} → {} · {state}", size(left), size(right))
+    };
+    Prepared {
+        preview: Preview::File,
+        info,
+        properties,
+    }
+}
+
+fn prepare(diff: &svn::Diff, options: ViewOptions) -> Prepared {
+    let properties = PropertyDiff::new(diff);
     let left = diff.before.as_deref();
     let right = diff.after.as_deref();
     let single = right.is_some()
@@ -263,8 +421,21 @@ fn prepare(diff: &svn::Diff, options: ViewOptions) -> Result<Prepared> {
                 | "dds"
         )
     {
-        let old = left.map(picture).transpose()?;
-        let new = right.map(picture).transpose()?;
+        let (old, new) = match left
+            .map(picture)
+            .transpose()
+            .and_then(|old| Ok((old, right.map(picture).transpose()?)))
+        {
+            Ok(images) => images,
+            Err(error) => {
+                let reason = match error.downcast_ref::<image::ImageError>() {
+                    Some(image::ImageError::Limits(_)) => "Image exceeds preview limits",
+                    _ => "Cannot decode image",
+                };
+                log::debug!("SVN image preview: {error:#}");
+                return fallback(diff, properties, reason);
+            }
+        };
         let info = if single {
             dimensions(&new)
         } else {
@@ -289,7 +460,7 @@ fn prepare(diff: &svn::Diff, options: ViewOptions) -> Result<Prepared> {
         } else {
             None
         };
-        return Ok(Prepared {
+        return Prepared {
             preview: Preview::Image(Pictures {
                 old: old.map(rendered),
                 new: new.map(rendered),
@@ -297,9 +468,9 @@ fn prepare(diff: &svn::Diff, options: ViewOptions) -> Result<Prepared> {
             }),
             info,
             properties,
-        });
+        };
     }
-    if !spreadsheet(&diff.path) && (left.is_some() || right.is_some()) {
+    if left.is_some() || right.is_some() {
         let left_bytes = left.unwrap_or_default();
         let right_bytes = right.unwrap_or_default();
         if let (Document::Text(before), Document::Text(after)) =
@@ -326,40 +497,17 @@ fn prepare(diff: &svn::Diff, options: ViewOptions) -> Result<Prepared> {
                     normalized
                 }
             };
-            return Ok(Prepared {
+            return Prepared {
                 preview: Preview::Text(Text {
                     before: (!single).then(|| display(before)),
                     after: display(after),
                 }),
                 info,
                 properties,
-            });
+            };
         }
     }
-    let left = diff.before.as_deref();
-    let size = |file: Option<&[u8]>| {
-        file.map(|bytes| format!("{} B", bytes.len()))
-            .unwrap_or_else(|| "Absent".into())
-    };
-    let info = if left.is_none() && right.is_none() {
-        "Folder properties".into()
-    } else {
-        format!(
-            "Binary · {} → {} · {}",
-            size(left),
-            size(right),
-            if left == right {
-                "Unchanged"
-            } else {
-                "Changed"
-            }
-        )
-    };
-    Ok(Prepared {
-        preview: Preview::File,
-        info,
-        properties,
-    })
+    fallback(diff, properties, "Binary file · No text preview")
 }
 
 pub(super) fn include_unsaved(
@@ -403,7 +551,12 @@ pub fn open(
     window: &mut Window,
     cx: &mut Context<Browser>,
 ) {
-    let target = browser.refresh_view.take();
+    let target = browser.refresh_view.take().map(|item| {
+        let options = item
+            .read_with(cx, |item, _| item.options)
+            .unwrap_or(browser.comparison);
+        (item, options)
+    });
     let preview = browser.preview.running.take().map(|(token, _)| token);
     load(browser, operation, diff, target, preview, window, cx);
 }
@@ -428,7 +581,7 @@ pub fn refresh_hunks(
                 browser,
                 comparison.operation.clone(),
                 next,
-                Some(item.clone()),
+                Some((item.clone(), comparison.options)),
                 None,
                 window,
                 cx,
@@ -441,14 +594,17 @@ fn load(
     browser: &Browser,
     operation: Operation,
     diff: svn::Diff,
-    existing: Option<WeakEntity<DiffView>>,
+    existing: Option<(WeakEntity<DiffView>, ViewOptions)>,
     preview: Option<u64>,
     window: &mut Window,
     cx: &mut Context<Browser>,
 ) {
     let handle = window.window_handle();
     let project = browser.project.clone();
-    let options = browser.comparison;
+    let (existing, options) = match existing {
+        Some((item, options)) => (Some(item), options),
+        None => (None, browser.comparison),
+    };
     let status_version = browser.repository.read(cx).version;
     let workspace = browser.workspace.clone();
     let data = Arc::new(diff);
@@ -476,7 +632,7 @@ fn load(
         let request = data.clone();
         let updating = existing.clone();
         let result = async {
-            let mut prepared = pending.await?;
+            let mut prepared = pending.await;
             if let Some(token) = preview
                 && !this.read_with(cx, |browser, _| {
                     browser.active && browser.preview.generation == token
@@ -566,10 +722,6 @@ fn load(
                                 window,
                                 cx,
                             );
-                            editor.set_diff_hunk_renderer(
-                                Some(Arc::new(HiddenUnstagedDiffHunkRenderer)),
-                                cx,
-                            );
                             editor
                                 .rhs_editor()
                                 .update(cx, |editor, _| editor.set_read_only(true));
@@ -604,6 +756,7 @@ fn load(
                             item.info = prepared.info;
                             item.properties = prepared.properties;
                             let index = item.index.min(item.changes.len().saturating_sub(1));
+                            item.install_controls(cx);
                             item.navigate_change(index, window, cx);
                             if focused {
                                 window.focus(&item.focus_handle(cx), cx);
@@ -676,7 +829,10 @@ fn load(
                         );
                     });
                 });
-                item.update(cx, |item, cx| item.navigate_change(0, window, cx));
+                item.update(cx, |item, cx| {
+                    item.install_controls(cx);
+                    item.navigate_change(0, window, cx);
+                });
             })?;
             anyhow::Ok(())
         }
@@ -774,7 +930,7 @@ pub(crate) struct DiffView {
     changes: Vec<Change>,
     index: usize,
     info: String,
-    properties: String,
+    properties: PropertyDiff,
     options: ViewOptions,
     excerpt_source: Option<Entity<Buffer>>,
     single: bool,
@@ -784,6 +940,89 @@ pub(crate) struct DiffView {
 
 #[derive(Clone)]
 struct SwipeDrag(gpui::EntityId);
+
+struct HunkControls(WeakEntity<DiffView>);
+
+#[derive(Clone, Copy)]
+enum HunkAction {
+    ExpandAbove,
+    ExpandBelow,
+    Revert,
+}
+
+impl editor::DiffHunkRenderer for HunkControls {
+    fn render_hunk_controls(
+        &self,
+        row: u32,
+        _: &buffer_diff::DiffHunkStatus,
+        hunk: Range<editor::Anchor>,
+        _: bool,
+        editor: &Entity<editor::Editor>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let item = self.0.upgrade()?;
+        let comparison = item.read(cx);
+        let view = comparison.view.as_ref()?;
+        let current = view.entity_id();
+        let index = comparison.hunk_index(editor, hunk, cx)?;
+        let mut controls = h_flex().gap_0p5();
+        let button = |action: HunkAction, id: &'static str, icon, label: &'static str| {
+            let item = self.0.clone();
+            div().debug_selector(move || format!("{id}-{index}")).child(
+                IconButton::new((id, row as u64), icon)
+                    .icon_size(IconSize::Small)
+                    .aria_label(label)
+                    .tooltip(ui::Tooltip::text(label))
+                    .disabled(comparison.pending.is_some())
+                    .on_click(move |_, window, cx| {
+                        item.update(cx, |item, cx| {
+                            if item.view.as_ref().map(Entity::entity_id) == Some(current)
+                                && item.pending.is_none()
+                            {
+                                item.hunk_action(index, action, window, cx);
+                            }
+                        })
+                        .log_err();
+                    }),
+            )
+        };
+        let (above, below) = comparison.hidden_context(index, cx);
+        let revert = comparison.data.editable && !comparison.options.ignore_edges;
+        if !above && !below && !revert {
+            return None;
+        }
+        if above {
+            controls = controls.child(button(
+                HunkAction::ExpandAbove,
+                "svn-expand-above",
+                IconName::ExpandUp,
+                "Show all unchanged lines above",
+            ));
+        }
+        if below {
+            controls = controls.child(button(
+                HunkAction::ExpandBelow,
+                "svn-expand-below",
+                IconName::ExpandDown,
+                "Show all unchanged lines below",
+            ));
+        }
+        if revert {
+            controls = controls.child(button(
+                HunkAction::Revert,
+                "svn-revert-hunk",
+                IconName::Undo,
+                "Revert this change to BASE…",
+            ));
+        }
+        Some(controls.into_any_element())
+    }
+
+    fn render_hunk_as_staged(&self, _: &buffer_diff::DiffHunkStatus, _: &App) -> bool {
+        false
+    }
+}
 
 impl Render for SwipeDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -916,7 +1155,7 @@ impl DiffView {
                         browser,
                         operation,
                         data.as_ref().clone(),
-                        Some(item),
+                        Some((item, options)),
                         None,
                         window,
                         cx,
@@ -926,7 +1165,152 @@ impl DiffView {
             .log_err();
     }
 
-    fn navigate_change(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn jump_to_source(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let line = self
+            .changes
+            .get(self.index)
+            .filter(|_| self.data.editable)
+            .map(|change| change.line);
+        let row = crate::tree::Row::path(self.data.path.clone(), None, false, 0, false);
+        self.browser
+            .update(cx, |browser, cx| {
+                browser.command(
+                    crate::commands::Command::JumpToSource(line),
+                    Some(row),
+                    window,
+                    cx,
+                );
+            })
+            .log_err();
+    }
+
+    fn install_controls(&self, cx: &mut Context<Self>) {
+        if let Some(view) = &self.view {
+            let item = cx.weak_entity();
+            view.update(cx, |view, cx| {
+                view.set_diff_hunk_renderer(Some(Arc::new(HunkControls(item))), cx);
+            });
+        }
+    }
+
+    fn hunk_index(
+        &self,
+        editor: &Entity<editor::Editor>,
+        hunk: Range<editor::Anchor>,
+        cx: &App,
+    ) -> Option<usize> {
+        let view = self.view.as_ref()?.read(cx);
+        let left = view.lhs_editor() == Some(editor);
+        if !left && view.rhs_editor() != editor {
+            return None;
+        }
+        let snapshot = editor.read(cx).buffer().read(cx).snapshot(cx);
+        let (start, buffer) = snapshot.anchor_to_buffer_anchor(hunk.start)?;
+        let (end, _) = snapshot.anchor_to_buffer_anchor(hunk.end)?;
+        let offsets = (start..end).to_offset(buffer);
+        self.changes
+            .binary_search_by(|change| {
+                let range = if left {
+                    &change.hunk.base
+                } else {
+                    &change.hunk.working
+                };
+                (range.start, range.end).cmp(&(offsets.start, offsets.end))
+            })
+            .ok()
+    }
+
+    fn hidden_context(&self, index: usize, cx: &App) -> (bool, bool) {
+        let (Some(source), Some(view), Some(change)) =
+            (&self.excerpt_source, &self.view, self.changes.get(index))
+        else {
+            return (false, false);
+        };
+        let buffer = view.read(cx).rhs_editor().read(cx).buffer().read(cx);
+        let Some(anchor) = buffer.buffer_point_to_anchor(source, Point::new(change.line, 0), cx)
+        else {
+            return (false, false);
+        };
+        let snapshot = buffer.snapshot(cx);
+        let Some((text, excerpt)) = snapshot.excerpt_containing(anchor..anchor) else {
+            return (false, false);
+        };
+        let range = excerpt.context.to_point(text);
+        let above = range.start.row > 0
+            && index
+                .checked_sub(1)
+                .and_then(|index| self.changes.get(index))
+                .is_none_or(|previous| previous.line < range.start.row);
+        let below = range.end.row < text.max_point().row
+            && self
+                .changes
+                .get(index + 1)
+                .is_none_or(|next| next.line > range.end.row);
+        (above, below)
+    }
+
+    fn hunk_action(
+        &mut self,
+        index: usize,
+        action: HunkAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(change) = self.changes.get(index) else {
+            return;
+        };
+        if matches!(action, HunkAction::Revert) {
+            self.revert_at(index, window, cx);
+            return;
+        }
+        let (Some(source), Some(view)) = (&self.excerpt_source, &self.view) else {
+            return;
+        };
+        let text = source.read(cx).snapshot();
+        let buffer = view.read(cx).rhs_editor().read(cx).buffer().read(cx);
+        let Some(diff) = buffer.diff_for(text.remote_id()) else {
+            return;
+        };
+        let mut ranges = buffer
+            .snapshot(cx)
+            .excerpts_for_buffer(text.remote_id())
+            .map(|excerpt| excerpt.context.to_point(&text))
+            .collect::<Vec<_>>();
+        let Some(position) = ranges
+            .iter()
+            .position(|range| (range.start.row..=range.end.row).contains(&change.line))
+        else {
+            return;
+        };
+        if matches!(action, HunkAction::ExpandAbove) {
+            let start = position
+                .checked_sub(1)
+                .and_then(|index| ranges.get(index))
+                .map_or(Point::new(0, 0), |previous| previous.end);
+            if let Some(range) = ranges.get_mut(position) {
+                range.start = start;
+            }
+        } else {
+            let end = ranges
+                .get(position + 1)
+                .map_or(text.max_point(), |next| next.start);
+            if let Some(range) = ranges.get_mut(position) {
+                range.end = end;
+            }
+        }
+        let path = editor::PathKey::for_buffer(source, cx);
+        view.update(cx, |editor, cx| {
+            editor.update_excerpts_for_path(path, source.clone(), ranges, 0, diff, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn navigate_change(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(view) = &self.view else { return };
         let Some(change) = self.changes.get(index) else {
             return;
@@ -965,8 +1349,12 @@ impl DiffView {
         )
     }
 
-    pub(super) fn revert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(change) = self.changes.get(self.index) else {
+    pub(super) fn revert(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.revert_at(self.index, window, cx);
+    }
+
+    fn revert_at(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(change) = self.changes.get(index) else {
             return;
         };
         if !self.data.editable || self.options.ignore_edges || self.pending.is_some() {
@@ -981,7 +1369,7 @@ impl DiffView {
         let path = self.data.path.clone();
         let detail = format!(
             "Remove change {} near line {} in {}?",
-            self.index + 1,
+            index + 1,
             change.line + 1,
             path.display()
         );
@@ -1005,120 +1393,15 @@ impl DiffView {
             .log_err();
     }
 
-    fn compare_spreadsheet(
-        &mut self,
-        configure: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let configured = SvnSettings::get_global(cx).xl_compare.clone();
-        let data = self.data.clone();
-        let browser = self.browser.clone();
-        cx.spawn_in(window, async move |_, cx| {
-            let existing = if configure {
-                None
-            } else {
-                cx.background_spawn(async move {
-                    let mut candidates = configured
-                        .map(PathBuf::from)
-                        .into_iter()
-                        .collect::<Vec<_>>();
-                    for (variable, relative) in [
-                        ("LOCALAPPDATA", r"Spreadsheet Tools\xlCompare\xlCompare.exe"),
-                        ("ProgramFiles", r"xlCompare\xlCompare.exe"),
-                        ("ProgramFiles(x86)", r"xlCompare\xlCompare.exe"),
-                    ] {
-                        if let Some(base) = std::env::var_os(variable) {
-                            candidates.push(PathBuf::from(base).join(relative));
-                        }
-                    }
-                    candidates
-                        .into_iter()
-                        .find(|path| valid_xlcompare(path) && path.is_file())
-                })
-                .await
-            };
-            let persist = existing.is_none();
-            let selected = if let Some(path) = existing {
-                Some(path)
-            } else {
-                let result = cx
-                    .update(|_, cx| {
-                        cx.prompt_for_paths(gpui::PathPromptOptions {
-                            files: true,
-                            directories: false,
-                            multiple: false,
-                            prompt: Some("Select xlCompare.exe".into()),
-                        })
-                    })?
-                    .await??;
-                result.and_then(|mut paths| paths.pop())
-            };
-            if let Some(executable) = selected {
-                browser.update_in(cx, |browser, window, cx| {
-                    if !valid_xlcompare(&executable) {
-                        browser.message(true, "Select xlCompare.exe".into(), cx);
-                        return;
-                    }
-                    let save = |browser: &Browser, path: &Path, cx: &mut Context<Browser>| {
-                        let path = path.display().to_string();
-                        settings::update_settings_file(
-                            browser.project.read(cx).fs().clone(),
-                            cx,
-                            move |settings, _| {
-                                settings.svn.get_or_insert_default().xl_compare_path = Some(path);
-                            },
-                        );
-                    };
-                    if configure {
-                        save(browser, &executable, cx);
-                        return;
-                    }
-                    browser.ask(
-                        Form::new("Compare in xlCompare", "Open Copies").detail(format!(
-                            "Open temporary copies of {} with {}?",
-                            data.path.display(),
-                            executable.display()
-                        )),
-                        window,
-                        cx,
-                        move |browser, _, _, cx| {
-                            if persist {
-                                save(browser, &executable, cx);
-                            }
-                            cx.spawn(async move |this, cx| {
-                                let result = cx
-                                    .background_spawn(async move {
-                                        launch_spreadsheet(&data, &executable).await
-                                    })
-                                    .await;
-                                if let Err(error) = result {
-                                    this.update(cx, |this, cx| {
-                                        this.message(
-                                            true,
-                                            format!("xlCompare failed. {error:#}"),
-                                            cx,
-                                        )
-                                    })
-                                    .log_err();
-                                }
-                            })
-                            .detach();
-                            Ok(())
-                        },
-                    );
-                })?;
-            }
-            anyhow::Ok(())
-        })
-        .detach_and_log_err(cx);
-    }
-
-    fn images(&self, pictures: &Pictures, cx: &mut Context<Self>) -> AnyElement {
+    fn images(&self, pictures: &Pictures, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let scale = window.scale_factor();
         let show = |image: &Arc<RenderImage>| {
-            img(image.clone())
+            div()
                 .size_full()
-                .object_fit(ObjectFit::Contain)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(pictures.scaled_image(image, scale))
         };
         let mut controls = h_flex().gap_1().flex_wrap();
         let mut body = h_flex()
@@ -1262,57 +1545,127 @@ impl DiffView {
     }
 }
 
+impl DiffView {
+    fn property_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let settings = theme::theme_settings(cx);
+        let size = settings.buffer_font_size(cx);
+        v_flex()
+            .id("svn-property-changes")
+            .debug_selector(|| "svn-property-changes".into())
+            .size_full()
+            .bg(cx.theme().colors().editor_background)
+            .py_2()
+            .gap_2()
+            .child(
+                div().px_4().child(
+                    Label::new(if self.properties.count == 0 {
+                        "No property changes".to_owned()
+                    } else {
+                        format!("Property changes ({})", self.properties.count)
+                    })
+                    .weight(gpui::FontWeight::SEMIBOLD),
+                ),
+            )
+            .when(!self.properties.rows.is_empty(), |body| {
+                body.child(
+                    uniform_list(
+                        "svn-property-lines",
+                        self.properties.rows.len(),
+                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                            let colors = cx.theme().colors();
+                            let font = theme::theme_settings(cx).buffer_font(cx);
+                            range
+                                .filter_map(|index| {
+                                    let (kind, text) = this.properties.rows.get(index)?;
+                                    let row = h_flex()
+                                        .h(size * 1.6)
+                                        .min_w_full()
+                                        .px_4()
+                                        .text_size(size)
+                                        .font(font.clone())
+                                        .text_color(colors.editor_foreground)
+                                        .whitespace_nowrap();
+                                    if let PropertyLine::Heading(status) = kind {
+                                        return Some(
+                                            row.gap_2()
+                                                .child(
+                                                    div()
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .child(text.clone()),
+                                                )
+                                                .child(
+                                                    Label::new(*status)
+                                                        .size(LabelSize::XSmall)
+                                                        .color(Color::Muted),
+                                                ),
+                                        );
+                                    }
+                                    let (marker, color) = match kind {
+                                        PropertyLine::Added => ("+", Color::Success),
+                                        PropertyLine::Removed => ("−", Color::Error),
+                                        _ => (" ", Color::Muted),
+                                    };
+                                    Some(
+                                        row.when(*kind == PropertyLine::Added, |row| {
+                                            row.bg(colors.editor_diff_hunk_added_background)
+                                        })
+                                        .when(*kind == PropertyLine::Removed, |row| {
+                                            row.bg(colors.editor_diff_hunk_deleted_background)
+                                        })
+                                        .child(
+                                            div()
+                                                .w(size * 1.5)
+                                                .flex_none()
+                                                .text_color(color.color(cx))
+                                                .child(marker),
+                                        )
+                                        .child(text.clone()),
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                    .with_width_from_item(Some(self.properties.widest))
+                    .min_h_0()
+                    .w_full()
+                    .flex_1(),
+                )
+            })
+            .into_any_element()
+    }
+}
+
 impl Render for DiffView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.changes.len();
         let sides = format!("{} → {}", self.data.before_label, self.data.after_label);
-        let undo = self.data.editable && self.browser.upgrade().is_some_and(|browser| {
-            matches!(browser.read(cx).undo.iter().rev().find(|operation| matches!(operation, Operation::UndoHunk { path, .. } if path == &self.data.path)), Some(Operation::UndoHunk { path, expected, .. })
-                if path == &self.data.path && Some(expected) == self.data.after.as_ref())
-        });
-        let content = if let Some(view) = &self.view {
+        let undo = self.data.editable
+            && self.browser.upgrade().is_some_and(|browser| {
+                browser
+                    .read(cx)
+                    .undo_for(Some(&self.data.path))
+                    .is_some_and(|change| Some(&change.expected) == self.data.after.as_ref())
+            });
+        let folder = self.data.before.is_none() && self.data.after.is_none();
+        let content = if folder {
+            self.property_view(cx)
+        } else if let Some(view) = &self.view {
             view.clone().into_any_element()
         } else if let Some(pictures) = &self.pictures {
-            self.images(pictures, cx)
+            self.images(pictures, window, cx)
         } else {
+            let (heading, detail) = self.info.split_once(" · ").unwrap_or((&self.info, ""));
             v_flex()
                 .id("svn-properties-view")
                 .size_full()
                 .overflow_y_scroll()
                 .p_4()
                 .gap_3()
+                .child(Label::new(heading.to_owned()))
                 .child(Label::new(self.data.path.display().to_string()))
-                .child(Label::new(self.info.clone()).color(Color::Muted))
-                .child(self.properties.clone())
-                .when(spreadsheet(&self.data.path), |body| {
-                    body.child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                Button::new(
-                                    "excel",
-                                    if self.data.before == self.data.after {
-                                        "Open in xlCompare…"
-                                    } else {
-                                        "Compare in xlCompare…"
-                                    },
-                                )
-                                .style(ButtonStyle::Filled)
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.compare_spreadsheet(false, window, cx)
-                                    },
-                                )),
-                            )
-                            .child(
-                                Button::new("configure-excel", "Choose xlCompare…").on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.compare_spreadsheet(true, window, cx)
-                                    }),
-                                ),
-                            ),
-                    )
-                })
+                .child(Label::new(detail.to_owned()).color(Color::Muted))
+                .child(self.properties.detail())
                 .into_any_element()
         };
         v_flex()
@@ -1434,7 +1787,7 @@ impl Render for DiffView {
                                 })),
                         )
                     })
-                    .when(!self.properties.is_empty(), |bar| {
+                    .when(!folder && self.properties.count > 0, |bar| {
                         bar.child(
                             Button::new("properties", "Properties…").label_size(LabelSize::Small).on_click(cx.listener(
                                 |this, _, window, cx| {
@@ -1442,7 +1795,7 @@ impl Render for DiffView {
                                         .update(cx, |browser, cx| {
                                             browser.ask(
                                                 Form::new("Property Changes", "Close")
-                                                    .detail(this.properties.clone()),
+                                                    .detail(this.properties.detail()),
                                                 window,
                                                 cx,
                                                 |_, _, _, _| Ok(()),
@@ -1452,7 +1805,14 @@ impl Render for DiffView {
                                 },
                             )),
                         )
-                    }),
+                    })
+                    .when(!folder, |bar| bar.child(
+                        IconButton::new("jump-to-source", IconName::ArrowUpRight)
+                            .aria_label("Jump to source")
+                            .tooltip(ui::Tooltip::text("Jump to source"))
+                            .disabled(self.pending.is_some() || self.browser.upgrade().is_none())
+                            .on_click(cx.listener(|this, _, window, cx| this.jump_to_source(window, cx))),
+                    )),
             )
             .when(!self.data.note.is_empty(), |body| {
                 body.child(
@@ -1474,57 +1834,73 @@ impl Render for DiffView {
     }
 }
 
-fn empty_book() -> Result<Vec<u8>> {
-    let mut book = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    let content = "http://schemas.openxmlformats.org/package/2006/content-types";
-    let package = "http://schemas.openxmlformats.org/package/2006/relationships";
-    let relationships = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-    let sheet = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-    for (name, body) in [
+#[test]
+fn property_diff_keeps_context_and_highlights_only_changed_lines() {
+    let mut data = svn::Diff::default();
+    for (name, before, after) in [
         (
-            "[Content_Types].xml",
-            format!(
-                r#"<Types xmlns="{content}"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#
-            ),
+            "svn:ignore",
+            "*.sln\nIntermediate\nSaved\nobj\nBinaries\n.cache\n",
+            "*.sln\nBinaries\nIntermediate\nSaved\nobj\n.cache\n",
         ),
-        (
-            "_rels/.rels",
-            format!(
-                r#"<Relationships xmlns="{package}"><Relationship Id="rId1" Type="{relationships}/officeDocument" Target="xl/workbook.xml"/></Relationships>"#
-            ),
-        ),
-        (
-            "xl/workbook.xml",
-            format!(
-                r#"<workbook xmlns="{sheet}" xmlns:r="{relationships}"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#
-            ),
-        ),
-        (
-            "xl/_rels/workbook.xml.rels",
-            format!(
-                r#"<Relationships xmlns="{package}"><Relationship Id="rId1" Type="{relationships}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#
-            ),
-        ),
-        (
-            "xl/worksheets/sheet1.xml",
-            format!(r#"<worksheet xmlns="{sheet}"><sheetData/></worksheet>"#),
-        ),
+        ("unchanged", "original", "original"),
+        ("custom", "one\ntwo\nthree", "one\n二\nthree"),
     ] {
-        book.start_file(
-            name,
-            zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored),
-        )?;
-        book.write_all(body.as_bytes())?;
+        data.old_properties
+            .insert(name.into(), before.as_bytes().to_vec());
+        data.new_properties
+            .insert(name.into(), after.as_bytes().to_vec());
     }
-    Ok(book.finish()?.into_inner())
+    let changes = PropertyDiff::new(&data);
+    assert_eq!(changes.count, 2);
+    assert_eq!(
+        changes.detail(),
+        "custom · Modified\n  one\n- two\n+ 二\n  three\n\nsvn:ignore · Modified\n  *.sln\n+ Binaries\n  Intermediate\n  Saved\n  obj\n- Binaries\n  .cache\n"
+    );
 }
 
-fn valid_xlcompare(path: &Path) -> bool {
-    path.is_absolute()
-        && path
-            .file_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case("xlCompare.exe"))
+#[test]
+fn property_diff_distinguishes_line_endings_and_measures_display_columns() {
+    let mut data = svn::Diff::default();
+    data.old_properties
+        .insert("eol".into(), b"value\r\nsecond\n".to_vec());
+    data.new_properties
+        .insert("eol".into(), b"value\nsecond".to_vec());
+    let changes = PropertyDiff::new(&data);
+    assert_eq!(
+        changes.detail(),
+        "eol · Modified\n- value  [CRLF]\n- second  [LF]\n+ value  [LF]\n+ second  [No newline]\n"
+    );
+    data.old_properties.clear();
+    data.new_properties.insert(
+        "eol".into(),
+        "日本語の設定変更\nlonger_ASCII_setting\n"
+            .as_bytes()
+            .to_vec(),
+    );
+    let changes = PropertyDiff::new(&data);
+    assert_eq!(
+        changes
+            .rows
+            .get(changes.widest)
+            .map(|(_, text)| text.as_ref()),
+        Some("longer_ASCII_setting")
+    );
+}
+
+#[test]
+fn property_diff_preserves_missing_empty_and_binary_values() {
+    let mut data = svn::Diff::default();
+    data.new_properties.insert("empty".into(), Vec::new());
+    data.old_properties
+        .insert("removed".into(), b"old\nvalue".to_vec());
+    data.new_properties.insert("binary".into(), vec![0, 255]);
+    let changes = PropertyDiff::new(&data);
+    assert_eq!(changes.count, 3);
+    assert_eq!(
+        changes.detail(),
+        "binary · Added\n+ Binary value · 2 B\n\nempty · Added\n+ (empty value)\n\nremoved · Deleted\n- old\n- value\n"
+    );
 }
 
 #[test]
@@ -1542,7 +1918,7 @@ fn single_views_preserve_spaces_and_skip_unused_images() -> Result<()> {
     };
     for before in [None, data.after.clone()] {
         data.before = before;
-        let Preview::Text(text) = prepare(&data, options)?.preview else {
+        let Preview::Text(text) = prepare(&data, options).preview else {
             anyhow::bail!("Expected plain text")
         };
         assert!(text.before.is_none());
@@ -1561,54 +1937,262 @@ fn single_views_preserve_spaces_and_skip_unused_images() -> Result<()> {
     data.path = "image.png".into();
     data.after = Some(png(10)?);
     data.before = data.after.clone();
-    let Preview::Image(images) = prepare(&data, options)?.preview else {
+    let Preview::Image(images) = prepare(&data, options).preview else {
         anyhow::bail!("Expected one image")
     };
     assert!(images.new.is_some() && images.old.is_none() && images.difference.is_none());
     data.before = Some(png(80)?);
-    let Preview::Image(images) = prepare(&data, options)?.preview else {
+    let Preview::Image(images) = prepare(&data, options).preview else {
         anyhow::bail!("Expected both images")
     };
     assert!(images.new.is_some() && images.old.is_some() && images.difference.is_some());
     Ok(())
 }
 
-async fn launch_spreadsheet(diff: &svn::Diff, executable: &Path) -> Result<()> {
-    ensure!(spreadsheet(&diff.path), "Not a spreadsheet");
-    let folder = tempfile::tempdir()?;
-    let mut command = smol::process::Command::new(executable);
-    command.current_dir(folder.path());
-    for (name, data) in [("before", &diff.before), ("after", &diff.after)] {
-        let ext = if data.is_some() {
-            extension(&diff.path)
-        } else {
-            "xlsx".to_owned()
-        };
-        let path = folder.path().join(format!("{name}.{ext}"));
-        if let Some(contents) = data {
-            std::fs::write(&path, contents)?;
-        } else {
-            std::fs::write(&path, empty_book()?)?;
+#[test]
+fn image_dimensions_and_unavailable_previews() {
+    let pictures = Pictures {
+        old: Some(rendered(image::RgbaImage::new(160, 32))),
+        new: Some(rendered(image::RgbaImage::new(40, 80))),
+        difference: None,
+    };
+    assert_eq!(pictures.maximum_size(), gpui::size(160., 80.));
+
+    let mut data = svn::Diff {
+        path: "broken.png".into(),
+        before: Some(vec![0, 1]),
+        after: Some(vec![0, 1]),
+        ..Default::default()
+    };
+    let image = prepare(&data, ViewOptions::default());
+    assert!(matches!(image.preview, Preview::File));
+    assert_eq!(image.info, "Cannot decode image · 2 B → 2 B · Unchanged");
+    data.path = "asset.bin".into();
+    data.after = Some(vec![0, 2, 3]);
+    let asset = prepare(&data, ViewOptions::default());
+    assert!(matches!(asset.preview, Preview::File));
+    assert_eq!(
+        asset.info,
+        "Binary file · No text preview · 2 B → 3 B · Changed"
+    );
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn images_share_the_same_scale_and_never_exceed_native_pixels(cx: &mut gpui::TestAppContext) {
+    struct ImageLayout {
+        pictures: Pictures,
+        width: f32,
+        height: f32,
+        scale: f32,
+    }
+    impl Render for ImageLayout {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mut body = h_flex()
+                .id("image-panes")
+                .debug_selector(|| "image-panes".into())
+                .w(px(self.width * 2.))
+                .h(px(self.height));
+            for (name, image) in [("old", &self.pictures.old), ("new", &self.pictures.new)] {
+                if let Some(image) = image {
+                    body = body.child(
+                        div().flex_1().min_w_0().h_full().child(
+                            div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    self.pictures
+                                        .scaled_image(image, self.scale)
+                                        .debug_selector(|| name.into()),
+                                ),
+                        ),
+                    );
+                }
+            }
+            div().size_full().child(body)
         }
-        command.arg(path);
     }
-    if diff.before == diff.after {
-        command.arg("-one_panel");
+    let (view, cx) = cx.add_window_view(|_, _| ImageLayout {
+        pictures: Pictures {
+            old: Some(rendered(image::RgbaImage::new(160, 32))),
+            new: Some(rendered(image::RgbaImage::new(40, 80))),
+            difference: None,
+        },
+        width: 240.,
+        height: 200.,
+        scale: 1.,
+    });
+    let mut failures = Vec::new();
+    for (width, height, scale, expected) in [
+        (240., 200., 1., 1.),
+        (80., 100., 1., 0.5),
+        (240., 20., 1., 0.25),
+        (240., 200., 2., 0.5),
+    ] {
+        view.update(cx, |view, cx| {
+            view.width = width;
+            view.height = height;
+            view.scale = scale;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let panes = cx.debug_bounds("image-panes");
+        for (name, original_width, original_height) in [("old", 160_f32, 32_f32), ("new", 40., 80.)]
+        {
+            let bounds = cx.debug_bounds(name);
+            if !bounds.is_some_and(|bounds| {
+                let fit =
+                    (bounds.size.width / original_width).min(bounds.size.height / original_height);
+                (fit - px(expected)).abs() < px(0.01)
+            }) {
+                failures.push(format!(
+                    "{name} {bounds:?}, panes {panes:?} at scale {scale}, expected {expected}"
+                ));
+            }
+        }
     }
-    let status = command
-        .arg(format!(
-            "-title1:{} ({})",
-            diff.path.display(),
-            diff.before_label
-        ))
-        .arg(format!(
-            "-title2:{} ({})",
-            diff.path.display(),
-            diff.after_label
-        ))
-        .args(["-quit_on_close", "-skip-wizard"])
-        .status()
-        .await?;
-    ensure!(status.success(), "Process exited with {status}");
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[cfg(test)]
+#[gpui::test]
+async fn compare_selective_context_and_inline_revert(cx: &mut gpui::TestAppContext) {
+    let result = exercise_inline_changes(cx).await;
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[cfg(test)]
+async fn exercise_inline_changes(cx: &mut gpui::TestAppContext) -> Result<()> {
+    crate::tests::init_test(cx);
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("inline");
+    let path = root.join("changed.txt");
+    crate::tests::create_wc(&root)?;
+    let fs = fs::FakeFs::new(cx.executor());
+    fs.insert_tree(&root, serde_json::json!({"changed.txt":"local"}))
+        .await;
+    let project = Project::test(fs, [root.as_path()], cx).await;
+    let (multi, cx) = cx.add_window_view(|window, cx| {
+        window.activate_window();
+        MultiWorkspace::test_new(project, window, cx)
+    });
+    cx.run_until_parked();
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    let browser = workspace
+        .read_with(cx, |workspace, cx| {
+            workspace.panel::<SvnPanel>(cx)?.read(cx).current_browser()
+        })
+        .context("Missing SVN browser")?;
+    let original = (0..110)
+        .map(|row| format!("row {row:03}\n"))
+        .collect::<String>();
+    let after = original
+        .replace("row 015", "one\nmore")
+        .replace("row 055", "変更")
+        .replace("row 090\n", "");
+    browser.update_in(cx, |browser, window, cx| {
+        browser.comparison.context_only = true;
+        browser.comparison.split = Some(false);
+        open(
+            browser,
+            Operation::Diff {
+                comparison: svn::Comparison::Working(path.clone()),
+                limit: svn::MAX_DIFF_LIMIT,
+            },
+            svn::Diff {
+                path,
+                before: Some(original.into_bytes()),
+                after: Some(after.clone().into_bytes()),
+                before_label: "BASE".into(),
+                after_label: "Working copy".into(),
+                editable: true,
+                ..Default::default()
+            },
+            window,
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    let item = workspace
+        .read_with(cx, |workspace, cx| workspace.active_item_as::<DiffView>(cx))
+        .context("Missing comparison")?;
+    let view = item
+        .read_with(cx, |item, _| item.view.clone())
+        .context("Missing editor")?;
+    let verify_ranges = |cx: &mut gpui::VisualTestContext| -> Result<()> {
+        item.read_with(cx, |item, cx| {
+            let view = view.read(cx);
+            for side in std::iter::once(view.rhs_editor()).chain(view.lhs_editor()) {
+                let snapshot = side.read(cx).buffer().read(cx).snapshot(cx);
+                let indices = snapshot
+                    .diff_hunks()
+                    .map(|hunk| item.hunk_index(side, hunk.multi_buffer_range, cx))
+                    .collect::<Vec<_>>();
+                assert_eq!(indices, vec![Some(0), Some(1), Some(2)]);
+            }
+        });
+        Ok(())
+    };
+    verify_ranges(cx)?;
+    item.update_in(cx, |item, window, cx| {
+        item.hunk_action(1, HunkAction::Revert, window, cx)
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(menu::Cancel);
+    cx.run_until_parked();
+    assert_eq!(item.read_with(cx, |item, _| item.index), 0);
+    item.read_with(cx, |item, cx| {
+        assert_eq!(item.hidden_context(0, cx), (true, true));
+        assert_eq!(item.hidden_context(1, cx), (true, true));
+    });
+    let click = |name: &'static str, cx: &mut gpui::VisualTestContext| -> Result<()> {
+        let center = cx
+            .debug_bounds(name)
+            .with_context(|| format!("Missing {name}"))?
+            .center();
+        cx.simulate_click(center, gpui::Modifiers::default());
+        cx.run_until_parked();
+        Ok(())
+    };
+    click("svn-expand-below-0", cx)?;
+    item.read_with(cx, |item, cx| {
+        assert_eq!(item.hidden_context(0, cx), (true, false));
+        assert_eq!(item.hidden_context(1, cx), (false, true));
+        assert_eq!(item.hidden_context(2, cx), (true, true));
+    });
+    view.update_in(cx, |view, window, cx| view.split(window, cx));
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |view, _| view.is_split()));
+    verify_ranges(cx)?;
+    item.update_in(cx, |item, window, cx| {
+        item.hunk_action(2, HunkAction::ExpandAbove, window, cx)
+    });
+    cx.run_until_parked();
+    verify_ranges(cx)?;
+    item.update_in(cx, |item, window, cx| {
+        assert_eq!(item.hidden_context(1, cx), (false, false));
+        assert_eq!(item.hidden_context(2, cx), (false, true));
+        item.navigate_change(1, window, cx);
+    });
+    cx.run_until_parked();
+    click("svn-revert-hunk-1", cx)?;
+    assert!(workspace.read_with(cx, |workspace, cx| {
+        workspace.active_modal::<dialog::Dialog>(cx).is_some()
+    }));
+    browser.update(cx, |browser, _| {
+        browser.comparison.context_only = false;
+        browser.comparison.ignore_edges = true;
+    });
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    item.read_with(cx, |item, _| {
+        assert!(item.options.context_only && !item.options.ignore_edges);
+        assert_eq!(
+            item.test_snapshot(),
+            (2, after.replace("変更", "row 055").as_bytes())
+        );
+    });
     Ok(())
 }

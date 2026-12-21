@@ -63,19 +63,18 @@ pub enum Command {
     StashMark,
     Undo,
     Open,
+    JumpToSource(Option<u32>),
     OpenExternal,
     Reveal,
     CopyName,
     CopyUrl,
     CopyPath,
     CopyRelative,
-    ShowFiles,
     ShowChanges,
     Messages,
     History,
     ChangeName,
     ToggleScope,
-    ToggleIgnored,
     ToggleFlat,
     ToggleUnversioned,
     ToggleLocks,
@@ -162,10 +161,7 @@ pub(crate) fn menu_entries(
                         panel.update(cx, |panel, cx| panel.for_command(Some(&path), window, cx));
                         if matches!(
                             command,
-                            Command::ShowFiles
-                                | Command::ShowChanges
-                                | Command::FileLog
-                                | Command::Commit
+                            Command::ShowChanges | Command::FileLog | Command::Commit
                         ) {
                             workspace.update(cx, |workspace, cx| {
                                 workspace.focus_panel::<SvnPanel>(window, cx);
@@ -208,20 +204,31 @@ pub fn context_menu(
     let selected = row.clone();
     let undo = !entity.read(cx).undo.is_empty();
     let signed_in = entity.read(cx).credentials.is_some();
-    let can_resolve = row.as_ref().is_some_and(|item| {
-        item.entry.as_ref().is_some_and(|entry| entry.conflicted)
-            || item.visible_changes.as_ref().is_some_and(|paths| {
-                entity
-                    .read(cx)
-                    .repository
-                    .read(cx)
-                    .snapshot
-                    .entries
-                    .iter()
-                    .any(|entry| entry.conflicted && paths.contains(&entry.path))
-            })
+    let checked_stash = row.as_ref().and_then(Row::stash_id).is_some_and(|id| {
+        let browser = entity.read(cx);
+        browser.tree.stash_selection.as_deref() == Some(id) && !browser.stash_checked.is_empty()
     });
-    Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+    let conflicts = row.as_ref().map(|item| {
+        let mut any = false;
+        let mut all_text = true;
+        let mut include = |entry: &Entry| {
+            if entry.conflict.is_some() {
+                any = true;
+                all_text &= entry.can_resolve_side();
+            }
+        };
+        if let Some(paths) = &item.visible_changes {
+            for entry in &entity.read(cx).repository.read(cx).snapshot.entries {
+                if paths.contains(&entry.path) {
+                    include(entry);
+                }
+            }
+        } else if let Some(entry) = &item.entry {
+            include(entry);
+        }
+        (any, all_text)
+    });
+    Some(ContextMenu::build(window, cx, move |mut menu, _, cx| {
         if let Some(item) = &row {
             match &item.kind {
                 Kind::Path(_) => {
@@ -266,7 +273,25 @@ pub fn context_menu(
                             .visible_lock_files
                             .as_ref()
                             .map_or(versioned || multiple, |files| !files.is_empty());
-                        if has_lock_targets {
+                        if page == Page::Locks
+                            && let Some(path) = item.path.as_deref()
+                        {
+                            menu = lock_review::row_menu(menu, &browser, path, cx);
+                            menu = menu_entries(
+                                menu,
+                                &browser,
+                                &row,
+                                &[("Check File Lock", CheckLock)],
+                            );
+                            if item.entry.as_ref().is_some_and(|entry| {
+                                entry.lock_state() == LockState::Free
+                                    && entry.versioned
+                                    && !entry.switched
+                                    && !entry.external
+                            }) {
+                                menu = menu_entries(menu, &browser, &row, &[("Lock…", Lock)]);
+                            }
+                        } else if has_lock_targets {
                             let mut locks = Vec::new();
                             if !item.directory && !multiple {
                                 locks.push(("Check File Lock", CheckLock));
@@ -276,12 +301,7 @@ pub fn context_menu(
                                 ("Unlock…", Unlock),
                                 ("Break Other Lock…", Break),
                             ]);
-                            let label = if page == Page::Files && (item.directory || multiple) {
-                                "Locks (Include Subfolders)"
-                            } else {
-                                "Locks"
-                            };
-                            menu = submenu(menu, label, &browser, &row, locks);
+                            menu = submenu(menu, "Locks", &browser, &row, locks);
                         }
                         if !multiple {
                             let mut properties = Vec::new();
@@ -306,18 +326,39 @@ pub fn context_menu(
                             }
                             menu = submenu(menu, "Properties", &browser, &row, properties);
                         }
-                        if can_resolve {
-                            menu = submenu(
-                                menu,
+                        if let Some((true, text_only)) = conflicts {
+                            let browser = browser.clone();
+                            let selected = row.clone();
+                            menu = menu.item(ContextMenuSubmenu::new(
                                 "Resolve Conflict",
-                                &browser,
-                                &row,
-                                vec![
-                                    ("Use Working Copy…", Resolve(Resolution::Working)),
-                                    ("Use Mine…", Resolve(Resolution::Mine)),
-                                    ("Use Theirs…", Resolve(Resolution::Theirs)),
-                                ],
-                            );
+                                move |menu, _, _| {
+                                    let menu = menu_entries(
+                                        menu,
+                                        &browser,
+                                        &selected,
+                                        &[("Use Working Copy…", Resolve(Resolution::Working))],
+                                    );
+                                    if text_only {
+                                        menu_entries(
+                                            menu,
+                                            &browser,
+                                            &selected,
+                                            &[
+                                                ("Use Mine…", Resolve(Resolution::Mine)),
+                                                ("Use Theirs…", Resolve(Resolution::Theirs)),
+                                            ],
+                                        )
+                                    } else {
+                                        menu.item(
+                                            ui::ContextMenuEntry::new("Use Mine…").disabled(true),
+                                        )
+                                        .item(
+                                            ui::ContextMenuEntry::new("Use Theirs…").disabled(true),
+                                        )
+                                        .label("Mine and Theirs require text-only conflicts.")
+                                    }
+                                },
+                            ));
                         }
                     }
                 }
@@ -388,7 +429,16 @@ pub fn context_menu(
                         &browser,
                         &row,
                         &[
-                            ("Apply Stash…", StashApply),
+                            (
+                                if checked_stash {
+                                    "Apply Checked Paths…"
+                                } else if matches!(item.kind, Kind::Stashed(..)) {
+                                    "Apply Selected Path…"
+                                } else {
+                                    "Apply Stash…"
+                                },
+                                StashApply,
+                            ),
                             ("Mark for Comparison", StashMark),
                             ("Rename Stash…", StashRename),
                             ("Export Stash…", StashExport),
@@ -401,7 +451,14 @@ pub fn context_menu(
                         menu,
                         &browser,
                         &row,
-                        &[("Apply Selected Paths…", StashApply)],
+                        &[(
+                            if checked_stash {
+                                "Apply Checked Paths…"
+                            } else {
+                                "Apply Selected Paths…"
+                            },
+                            StashApply,
+                        )],
                     );
                 }
                 Kind::Folder(Group::Revision(number), _) if item.path.is_some() => {
@@ -456,9 +513,6 @@ pub fn context_menu(
                 menu = submenu(menu, "Copy", &browser, &row, copy);
                 if !item.multiple() && page != Page::Changes {
                     menu = menu_entries(menu, &browser, &row, &[("Show in Changes", ShowChanges)]);
-                }
-                if !item.multiple() && page != Page::Files {
-                    menu = menu_entries(menu, &browser, &row, &[("Show in Files", ShowFiles)]);
                 }
             }
             return menu;
@@ -522,7 +576,6 @@ pub fn context_menu(
                 ("Toggle Project Scope", ToggleScope),
                 ("Toggle Unversioned Contents", ToggleUnversioned),
                 ("Toggle Lock-only Files", ToggleLocks),
-                ("Toggle Ignored Files", ToggleIgnored),
                 ("Check Versioned Changes", SelectVersioned),
             ],
         );
@@ -569,8 +622,17 @@ fn revision_number(text: &str) -> Result<i32> {
     Ok(value)
 }
 
+pub(super) fn count_label(count: usize, noun: &str) -> String {
+    let suffix = if count == 1 { "" } else { "s" };
+    format!("{count} {noun}{suffix}")
+}
+
 fn selected_detail(root: &Path, entries: &[Entry]) -> String {
-    let mut detail = format!("{} · {} item(s)", root.display(), entries.len());
+    let mut detail = format!(
+        "{} · {}",
+        root.display(),
+        count_label(entries.len(), "item")
+    );
     for entry in entries {
         let label = if entry.identical_recreation() {
             "D (matches BASE, cancels scheduled deletion)"
@@ -600,7 +662,123 @@ fn selected_detail(root: &Path, entries: &[Entry]) -> String {
     detail
 }
 
+fn merge_detail(root: &Path, plan: &svn::MergePlan) -> String {
+    const LIMIT: usize = 100;
+    let mut detail = format!(
+        "From {} · r{}\nInto {} · r{}\n{} · {}",
+        plan.source,
+        plan.revision,
+        plan.destination,
+        plan.destination_revision,
+        count_label(plan.changes.len(), "change"),
+        count_label(plan.conflicts.len(), "potential conflict")
+    );
+    let conflicts = plan
+        .conflicts
+        .iter()
+        .filter_map(|path| plan.changes.get(path).map(|state| (path, state)));
+    let others = plan
+        .changes
+        .iter()
+        .filter(|(path, _)| !plan.conflicts.contains(*path));
+    for (path, state) in conflicts.chain(others).take(LIMIT) {
+        let relative = path.strip_prefix(root).unwrap_or(path);
+        let name = if relative.as_os_str().is_empty() {
+            ".".to_owned()
+        } else {
+            relative.display().to_string()
+        };
+        let warning = if plan.conflicts.contains(path) {
+            " · Conflict"
+        } else {
+            ""
+        };
+        detail.push_str(&format!("\n{}  {name}{warning}", state.label()));
+    }
+    if plan.changes.len() > LIMIT {
+        detail.push_str(&format!(
+            "\n{} omitted",
+            count_label(plan.changes.len() - LIMIT, "path")
+        ));
+    }
+    detail
+}
+
+#[test]
+fn merge_review_keeps_conflicts_visible_above_the_path_limit() {
+    let root = Path::new(r"C:\wc");
+    let plan = svn::MergePlan {
+        source: "file:///repo/branches/work".into(),
+        revision: 42,
+        destination: "file:///repo/trunk".into(),
+        destination_revision: 38,
+        fingerprint: Vec::new(),
+        changes: (0..=100)
+            .map(|index| (root.join(format!("{index:03}")), State::Modified))
+            .collect(),
+        conflicts: [root.join("100")].into(),
+    };
+    let review = merge_detail(root, &plan);
+    assert!(
+        review.starts_with("From file:///repo/branches/work · r42\nInto file:///repo/trunk · r38")
+    );
+    assert!(review.contains("101 changes · 1 potential conflict\nM  100 · Conflict"));
+    assert!(review.ends_with("1 path omitted"));
+}
+
 impl Browser {
+    pub(super) fn confirm_unprotected_discard(
+        &mut self,
+        selection: Vec<Entry>,
+        unlock: bool,
+        fingerprint: String,
+        error: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let identity = self.repository.read(cx).identity();
+        let paths = selected_detail(&self.root.path, &selection);
+        let release = if unlock {
+            " Selected locks will also be released."
+        } else {
+            ""
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Backup stash failed. Discard changes anyway?",
+            Some(&format!(
+                "These changes cannot be restored from a stash.{release}\n\n{paths}\n\n{error}"
+            )),
+            &["Cancel", "Discard Without Backup"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(1) = answer.await {
+                this.update_in(cx, |this, window, cx| {
+                    if !this.active || identity != this.repository.read(cx).identity() {
+                        this.message(
+                            true,
+                            "Working copy changed. Review the changes again.".into(),
+                            cx,
+                        );
+                        return;
+                    }
+                    this.run(
+                        Operation::DiscardWithoutBackup {
+                            unlock,
+                            fingerprint,
+                        },
+                        selection,
+                        window,
+                        cx,
+                    );
+                })
+                .log_err();
+            }
+        })
+        .detach();
+    }
+
     pub fn command(
         &mut self,
         command: Command,
@@ -620,6 +798,7 @@ impl Browser {
                     | Command::CopyRelative
                     | Command::Detail
                     | Command::Open
+                    | Command::JumpToSource(_)
                     | Command::Reveal
                     | Command::GlobalIgnores
             )
@@ -647,15 +826,16 @@ impl Browser {
             self.pending_page = None;
             self.preview.cancel();
         }
-        if let Err(error) = self.dispatch(command, row, window, cx) {
+        if let Err(error) = self.dispatch(command, row, false, window, cx) {
             self.message(true, format!("{error:#}"), cx);
         }
     }
 
-    fn dispatch(
+    pub(super) fn dispatch(
         &mut self,
         command: Command,
         row: Option<Row>,
+        resumed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
@@ -683,6 +863,7 @@ impl Browser {
                         | CopyRelative
                         | Detail
                         | Open
+                        | JumpToSource(_)
                         | Reveal
                         | GlobalIgnores
                 ),
@@ -714,7 +895,7 @@ impl Browser {
                 .snapshot
                 .entries
                 .iter()
-                .filter(|entry| entry.conflicted && paths.contains(&entry.path))
+                .filter(|entry| entry.conflict.is_some() && paths.contains(&entry.path))
                 .cloned()
                 .collect();
         } else if !targets.is_empty()
@@ -748,9 +929,6 @@ impl Browser {
                 })
                 .cloned()
                 .collect();
-            if let Some(row) = &row {
-                row.include_unversioned_targets(&mut selection);
-            }
         } else if targets.len() > 1 && matches!(command, Delete | Changelist | Resolve(_)) {
             let targets = targets
                 .iter()
@@ -769,7 +947,7 @@ impl Browser {
                 .collect();
             ensure!(
                 selection.len() == targets.len(),
-                "Choose versioned items in Files for this operation"
+                "Choose versioned items in Changes for this operation"
             );
             if command == Delete {
                 selection.retain(|entry| {
@@ -782,7 +960,7 @@ impl Browser {
             }
         }
         match command {
-            Refresh => self.refresh(false, window, cx),
+            Refresh => self.refresh_page(window, cx),
             Remote => self.change_page(Page::Locks, window, cx),
             Cancel => self.cancel(window, cx),
             Diff => {
@@ -875,6 +1053,28 @@ impl Browser {
             }
             Commit | Stage | Unstage | UnstageAll | Delete | Discard | Stash | Changelist
             | Rename | Resolve(_) => {
+                if command == Commit
+                    && !resumed
+                    && row.is_none()
+                    && !repo.snapshot.incoming
+                    && !repo.remote_failure
+                    && self.simple_commit(&selection)
+                {
+                    let message = self.commit.read(cx).text(cx);
+                    ensure!(!message.trim().is_empty(), "Enter a commit message");
+                    self.run(
+                        Operation::Commit(CommitOptions {
+                            message,
+                            renames: Vec::new(),
+                            keep_locks: self.settings.keep_locks,
+                            update_after: false,
+                        }),
+                        selection,
+                        window,
+                        cx,
+                    );
+                    return Ok(());
+                }
                 if matches!(command, Commit | Stage | Stash | Discard)
                     && ((row.is_some() && visible_changes.is_none())
                         || !self.settings.unversioned
@@ -894,65 +1094,51 @@ impl Browser {
                     self.rename_selection = selection.clone();
                     self.run(Operation::ExpandSelection, selection, window, cx);
                 } else {
-                    self.review_selection(command, selection, window, cx)?;
+                    self.review_selection(command, selection, Vec::new(), window, cx)?;
                 }
             }
-            Update | UpdateTo | UpdateOptions => {
-                let target = if command == UpdateTo {
-                    number()?.to_string()
-                } else {
-                    "HEAD".into()
-                };
-                let mut detail = format!(
-                    "{}\nHEAD preserves local edits and may create conflicts. \
-                     Updating to a number backs up and discards local versioned changes \
-                     before updating the entire working copy.",
-                    self.root.path.display()
-                );
-                if command == UpdateOptions {
-                    detail.push_str("\n\nInclude externals is available for HEAD only. It uses separate sign-in prompts when needed and skips your session credentials.");
-                }
-                let mut form = Form::new("Update Working Copy", "Update").detail(detail);
-                if command == UpdateOptions {
-                    form = form
-                        .field("Revision", target.clone())
-                        .check("Include externals", false);
-                } else if command == UpdateTo {
-                    form = form.check(
-                        format!("Discard local versioned changes and update to r{target}"),
-                        false,
-                    );
-                }
+            Update => self.run(
+                Operation::Update {
+                    revision: Revision::Head,
+                    include_externals: false,
+                    approved: None,
+                },
+                vec![],
+                window,
+                cx,
+            ),
+            UpdateTo => self.run(
+                Operation::PreviewUpdate {
+                    revision: number()?,
+                },
+                vec![],
+                window,
+                cx,
+            ),
+            UpdateOptions => {
+                let form = Form::new("Update Working Copy", "Continue")
+                    .detail(format!(
+                        "{}\nHEAD keeps local edits. A number backs up and discards local versioned changes.\nExternals require HEAD and use separate sign-in prompts.",
+                        self.root.path.display()
+                    ))
+                    .field("Revision", "HEAD")
+                    .check("Include externals", false);
                 self.ask(form, window, cx, move |this, mut answers, window, cx| {
-                    if command == UpdateTo {
-                        let confirmation = format!("Discard local versioned changes and update to r{target}");
-                        ensure!(answers.checked(&confirmation), "Confirm the update to r{target} first");
-                    }
-                    let revision = revision(if command == UpdateOptions {
-                        answers.text("Revision")
-                    } else {
-                        target
-                    })?;
+                    let revision = revision(answers.text("Revision"))?;
                     let include_externals = answers.checked("Include externals");
-                    ensure!(!include_externals || revision == Revision::Head, "Choose HEAD or clear Include externals.");
-                    let operation = Operation::Update { revision, include_externals };
-                    if command == UpdateOptions && let Revision::Number(number) = revision {
-                        let details = format!(
-                            "Back up and discard versioned changes in {} before updating to r{number}.",
-                            this.root.path.display()
-                        );
-                        this.confirm(
-                            "Discard Versioned Changes and Update?",
-                            "Update",
-                            details,
-                            operation,
-                            vec![],
-                            window,
-                            cx,
-                        );
-                    } else {
-                        this.run(operation, vec![], window, cx);
-                    }
+                    ensure!(
+                        !include_externals || revision == Revision::Head,
+                        "Choose HEAD or clear Include externals."
+                    );
+                    let operation = match revision {
+                        Revision::Number(revision) => Operation::PreviewUpdate { revision },
+                        _ => Operation::Update {
+                            revision,
+                            include_externals,
+                            approved: None,
+                        },
+                    };
+                    this.run(operation, vec![], window, cx);
                     Ok(())
                 });
             }
@@ -1134,41 +1320,36 @@ impl Browser {
                 );
             }
             Cleanup => {
-                let previous = self.previous_options(cx);
-                let form = Form::new("Clean Up Working Copy", "Clean Up")
-                    .detail(format!(
-                        "{}\nClose other SVN clients before breaking working copy locks. \
-                         This does not release server file locks.",
-                        self.root.path.display()
-                    ))
-                    .check("Break working copy locks", false)
-                    .check("Repair timestamps", previous.repair)
-                    .check("Clear DAV cache", previous.clear_cache)
-                    .check("Vacuum pristine copies", previous.vacuum)
-                    .check("Include externals", false);
-                self.ask(form, window, cx, |this, answers, window, cx| {
-                    let cleanup = svn::Cleanup {
-                        break_locks: answers.checked("Break working copy locks"),
-                        repair_timestamps: answers.checked("Repair timestamps"),
-                        clear_cache: answers.checked("Clear DAV cache"),
-                        vacuum: answers.checked("Vacuum pristine copies"),
-                        include_externals: answers.checked("Include externals"),
-                    };
-                    this.run(Operation::Cleanup(cleanup), vec![], window, cx);
-                    Ok(())
-                });
+                let path = paths::data_dir().join("svn/cleanup.json");
+                let options =
+                    cx.background_spawn(async move { load_preferences::<svn::Cleanup>(&path) });
+                cx.spawn_in(window, async move |this, cx| {
+                    let options = options.await;
+                    this.update_in(cx, |this, window, cx| {
+                        if !this.active {
+                            return;
+                        }
+                        match options {
+                            Ok(previous) => this.confirm_cleanup(previous, window, cx),
+                            Err(error) => this.message(
+                                true,
+                                format!("Could not load cleanup options. {error:#}"),
+                                cx,
+                            ),
+                        }
+                    })
+                    .log_err();
+                })
+                .detach();
             }
             Branch => {
                 let info = &repo.snapshot.info;
                 let previous = self.previous_options(cx);
+                let source = info.url.clone();
                 let form = Form::new("Create Branch", "Commit Branch")
-                    .detail(
-                        "This immediately copies a repository folder and commits it on the server.",
-                    )
-                    .field(
-                        "Source URL",
-                        previous.branch_source.unwrap_or_else(|| info.url.clone()),
-                    )
+                    .detail(format!(
+                        "Source URL · {source}\nThis creates a commit on the server."
+                    ))
                     .field(
                         "Destination URL",
                         previous
@@ -1187,9 +1368,9 @@ impl Browser {
                         "Check out the new branch",
                         previous.checkout_branch.unwrap_or(true),
                     );
-                self.ask(form, window, cx, |this, mut answer, window, cx| {
+                self.ask(form, window, cx, move |this, mut answer, window, cx| {
                     let operation = Operation::Branch {
-                        source: answer.text("Source URL"),
+                        source,
                         destination: answer.text("Destination URL"),
                         revision: revision(answer.text("Revision"))?,
                         message: answer.text("Message"),
@@ -1345,11 +1526,12 @@ impl Browser {
                                     .join("\n")
                             ))
                         };
-                        let entire = paths.is_empty() || paths.len() == summary.items.len();
+                        let entire = summary.manual
+                            && (paths.is_empty() || paths.len() == summary.items.len());
                         if entire {
                             let previous = self.previous_options(cx).remove_stash;
                             form = form
-                                .check(REMOVE_STASH, previous.unwrap_or(false))
+                                .check(REMOVE_STASH, previous.unwrap_or(true))
                                 .check(REMEMBER_CHOICE, previous.is_some());
                         }
                         self.ask(form, window, cx, move |this, answers, window, cx| {
@@ -1418,7 +1600,7 @@ impl Browser {
                     _ => bail!("Invalid stash action"),
                 }
             }
-            Open | Reveal | OpenExternal => {
+            Open | JumpToSource(_) | Reveal | OpenExternal => {
                 let path = path()?;
                 let root = self.root.path.clone();
                 cx.spawn_in(window, async move |this, cx| {
@@ -1426,6 +1608,9 @@ impl Browser {
                         .background_spawn(async move {
                             let path = svn::target_path(&root, &path)?;
                             ensure!(path.try_exists()?, "The current local file is missing");
+                            if matches!(command, JumpToSource(_)) {
+                                ensure!(path.is_file(), "No local source file at this path");
+                            }
                             anyhow::Ok((path.is_dir(), path))
                         })
                         .await;
@@ -1461,11 +1646,21 @@ impl Browser {
                         })
                         .ok()
                         .flatten();
-                    if let Some(task) = task
-                        && let Err(error) = task.await
-                    {
-                        this.update(cx, |this, cx| this.message(true, format!("{error:#}"), cx))
-                            .log_err();
+                    let Some(task) = task else { return };
+                    match task.await {
+                        Ok(item) => {
+                            if let JumpToSource(Some(line)) = command
+                                && let Some(editor) = item.downcast::<editor::Editor>()
+                            {
+                                editor.update_in(cx, |editor, window, cx| {
+                                    editor.go_to_singleton_buffer_point(language::Point::new(line, 0), window, cx);
+                                }).log_err();
+                            }
+                        }
+                        Err(error) => {
+                            this.update(cx, |this, cx| this.message(true, format!("{error:#}"), cx))
+                                .log_err();
+                        }
                     }
                 })
                 .detach();
@@ -1504,16 +1699,7 @@ impl Browser {
                     .join("\r\n");
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
-            ShowFiles | ShowChanges => self.reveal(
-                path()?,
-                if command == ShowFiles {
-                    Page::Files
-                } else {
-                    Page::Changes
-                },
-                window,
-                cx,
-            ),
+            ShowChanges => self.reveal_change(path()?, window, cx),
             Messages => {
                 let detail = self
                     .messages
@@ -1593,12 +1779,6 @@ impl Browser {
                 self.persist_draft(cx);
                 self.rebuild(cx);
             }
-            ToggleIgnored => {
-                self.tree.show_ignored = !self.tree.show_ignored;
-                self.persist_draft(cx);
-                self.files.clear();
-                self.change_page(Page::Files, window, cx);
-            }
             ToggleUnversioned => {
                 self.settings.unversioned = !self.settings.unversioned;
                 self.persist_draft(cx);
@@ -1647,18 +1827,17 @@ impl Browser {
                 .context("Workspace closed")?
                 .update(cx, |workspace, cx| checkout(workspace, window, cx)),
             Undo => {
-                let requested = row.as_ref().and_then(|row| row.path.as_ref());
-                let operation = self.undo.iter().rev().find(|operation| {
-                    matches!(operation, Operation::UndoHunk { path, .. } if requested.is_none_or(|target| target == path))
-                }).context("No change to restore")?;
-                let Operation::UndoHunk { path, .. } = operation else {
-                    bail!("Invalid undo history")
-                };
+                let requested = row.as_ref().and_then(|row| row.path.as_deref());
+                let change = self.undo_for(requested).context("No change to restore")?;
                 self.confirm(
                     "Restore Reverted Hunk?",
                     "Restore",
-                    path.display().to_string(),
-                    operation.clone(),
+                    change.path.display().to_string(),
+                    Operation::UndoHunk {
+                        path: change.path.clone(),
+                        expected: change.expected.clone(),
+                        restore: change.restore.clone(),
+                    },
                     vec![],
                     window,
                     cx,
@@ -1680,22 +1859,28 @@ impl Browser {
             .map(|entry| entry.path)
             .collect::<std::collections::BTreeSet<_>>();
         let excluded = self.exclusions()?;
+        let mut skipped = Vec::new();
         selection.retain(|entry| {
-            original.contains(&entry.path)
+            let keep = original.contains(&entry.path)
                 || !excluded.is_match(
                     entry
                         .path
                         .strip_prefix(&self.root.path)
                         .unwrap_or(&entry.path),
-                )
+                );
+            if !keep && command == Command::Stash {
+                skipped.push(entry.path.clone());
+            }
+            keep
         });
-        self.review_selection(command, selection, window, cx)
+        self.review_selection(command, selection, skipped, window, cx)
     }
 
     fn review_selection(
         &mut self,
         command: Command,
         selection: Vec<Entry>,
+        mut skipped: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
@@ -1709,22 +1894,15 @@ impl Browser {
                         "Enter a commit message"
                     );
                 }
-                let source = |entry: &Entry| {
-                    !entry.directory
-                        && entry.partner().is_none()
-                        && matches!(entry.state, State::Missing | State::Deleted)
-                        && entry.stamp.is_none()
-                };
-                let destination = |entry: &Entry| {
-                    !entry.directory
-                        && entry.partner().is_none()
-                        && matches!(entry.state, State::Unversioned | State::Added)
-                };
-                let from = selection.iter().any(source);
-                let to = selection.iter().any(destination);
+                let from = selection.iter().any(Entry::is_move_source);
+                let to = selection.iter().any(Entry::is_move_destination);
                 let mut candidates = selection.clone();
-                if command == Stage && from != to {
+                if command == Stage && (from || to) {
                     let excluded = self.exclusions()?;
+                    let selected = selection
+                        .iter()
+                        .map(|entry| &entry.path)
+                        .collect::<std::collections::BTreeSet<_>>();
                     candidates.extend(
                         self.repository
                             .read(cx)
@@ -1732,14 +1910,8 @@ impl Browser {
                             .entries
                             .iter()
                             .filter(|entry| {
-                                (if from {
-                                    destination(entry)
-                                } else {
-                                    source(entry)
-                                }) && !entry.copied
-                                    && !entry.external
-                                    && !entry.switched
-                                    && !entry.conflicted
+                                (entry.is_move_source() || entry.is_move_destination())
+                                    && !selected.contains(&entry.path)
                                     && !excluded.is_match(
                                         entry
                                             .path
@@ -1751,7 +1923,9 @@ impl Browser {
                     );
                 }
                 self.pending_action = Some(command);
-                if candidates.iter().any(source) && candidates.iter().any(destination) {
+                if candidates.iter().any(Entry::is_move_source)
+                    && candidates.iter().any(Entry::is_move_destination)
+                {
                     self.rename_selection = selection;
                     self.run(
                         Operation::RenameCandidates {
@@ -1780,142 +1954,182 @@ impl Browser {
                     }
                 }
                 if command == Stash {
-                    let conflicts = selection
+                    let conflicts = self
+                        .repository
+                        .read(cx)
+                        .snapshot
+                        .entries
                         .iter()
-                        .filter(|entry| entry.conflicted || entry.state == State::Conflicted)
+                        .chain(&selection)
+                        .filter(|entry| {
+                            entry.conflict.is_some() || entry.state == State::Conflicted
+                        })
                         .map(|entry| entry.path.clone())
                         .collect::<std::collections::BTreeSet<_>>();
                     if !conflicts.is_empty() {
-                        let mut skipped = Vec::new();
                         selection.retain(|entry| {
                             let skip = entry.path.ancestors().any(|path| conflicts.contains(path))
                                 || entry.partner().is_some_and(|partner| {
                                     partner.ancestors().any(|path| conflicts.contains(path))
                                 });
                             if skip {
-                                skipped.push(entry.clone());
+                                skipped.push(entry.path.clone());
                             }
                             !skip
                         });
-                        ensure!(
-                            !selection.is_empty(),
-                            "Resolve conflicts before stashing these paths."
-                        );
-                        warning.push_str(&format!("Leaving conflicted paths and related moves in the working copy\n{}\n\n", selected_detail(&self.root.path, &skipped)));
                     }
-                }
-                ensure!(!selection.is_empty(), "Select one or more paths");
-                if matches!(command, Stash | Discard)
-                    && selection.iter().any(|entry| {
-                        entry.moved_from.as_ref().is_some_and(|source| {
-                            entry.directory || svn::path_key(source) == svn::path_key(&entry.path)
-                        })
-                    })
-                {
-                    warning.push_str("Save this move separately. Both paths must be selected. The original name will be restored without replacing files. Local edits or unversioned children will stop the operation.\n\n");
-                }
-                if matches!(command, Stash | Discard)
-                    && selection.iter().any(|entry| {
-                        entry.copied && entry.state == State::Added && entry.partner().is_none()
-                    })
-                {
-                    warning.push_str("Copied folders include all their children. Applying this stash later will contact the repository to restore copy history.\n\n");
-                }
-                if matches!(command, Stash | Discard)
-                    && selection.iter().any(|entry| entry.state == State::Replaced)
-                {
-                    warning.push_str("Plain file replacements will be stored as content and property changes. Applying the stash will not reschedule the replacement.\n\n");
-                }
-                let detail = format!("{warning}{}", selected_detail(&self.root.path, &selection));
-                let mut form = match command {
-                    Unstage | UnstageAll => Form::new("Cancel SVN Scheduling", "Unstage")
-                        .detail(format!("Keep working files on disk.\n{detail}")),
-                    Delete => Form::new("Schedule Deletion", "Delete").detail(format!(
-                        "This removes the selected versioned paths from disk.\n{detail}"
-                    )),
-                    Discard => Form::new("Discard Changes", "Discard").detail(format!(
-                        "Save a backup stash before discarding these changes.\n{detail}"
-                    )),
-                    Stash => Form::new("Stash Changes", "Stash")
-                        .detail(detail)
-                        .field("Message", self.commit.read(cx).text(cx)),
-                    Rename => Form::new("Rename", "Rename").detail(detail).field(
-                        "Name",
-                        selection
-                            .first()
-                            .context("Select an item")?
-                            .path
-                            .file_name()
-                            .context("Missing name")?
-                            .to_string_lossy(),
-                    ),
-                    Changelist => Form::new("Set Changelist", "Apply")
-                        .detail(detail)
-                        .field("Name (blank to remove)", ""),
-                    Resolve(choice) => Form::new("Resolve Conflict", "Resolve").detail(format!(
-                        "Use {choice:?} to resolve these conflicts. Save a backup first.\n{detail}"
-                    )),
-                    _ => bail!("Invalid selection"),
-                };
-                let count = selection
-                    .iter()
-                    .filter(|entry| entry.local_lock.is_some())
-                    .count();
-                let release =
-                    format!("Verify and release {count} lock(s) held by this working copy");
-                let offer_release = count > 0 && matches!(command, Stash | Discard);
-                if offer_release {
-                    let options = self.previous_options(cx);
-                    let previous = if command == Stash {
-                        options.unlock_stash
-                    } else {
-                        options.unlock_discard
-                    };
-                    form = form
-                        .check(release.clone(), previous.unwrap_or(false))
-                        .check(REMEMBER_CHOICE, previous.is_some());
-                }
-                self.ask(form, window, cx, move |this, mut answers, window, cx| {
-                    let unlock = offer_release && answers.checked(&release);
-                    if offer_release {
-                        this.remember_option(
-                            |previous| {
-                                let preference = answers.checked(REMEMBER_CHOICE).then_some(unlock);
-                                if command == Stash {
-                                    previous.unlock_stash = preference;
+                    if !skipped.is_empty() {
+                        warning.push_str(&format!(
+                            "Excluded {}\n",
+                            count_label(skipped.len(), "path")
+                        ));
+                        for path in skipped {
+                            let relative = path.strip_prefix(&self.root.path).unwrap_or(&path);
+                            warning.push_str(&format!(
+                                "{}\n",
+                                if relative.as_os_str().is_empty() {
+                                    ".".into()
                                 } else {
-                                    previous.unlock_discard = preference;
+                                    relative.display().to_string()
                                 }
-                            },
+                            ));
+                        }
+                        if selection.is_empty() {
+                            self.show_details("No Changes to Stash", warning, window, cx);
+                            return Ok(());
+                        }
+                        warning.push('\n');
+                    }
+                    if selection.iter().any(|entry| {
+                        entry.copied || entry.partner().is_some() || entry.state == State::Replaced
+                    }) {
+                        self.pending_stash = Some((selection.clone(), warning));
+                        self.run(
+                            Operation::Stash(StashAction::Preview),
+                            selection,
+                            window,
                             cx,
                         );
+                        return Ok(());
                     }
-                    let operation = match command {
-                        Unstage | UnstageAll => Operation::Unstage,
-                        Delete => Operation::Delete,
-                        Discard => Operation::Revert { unlock },
-                        Stash => Operation::Stash(StashAction::Create {
-                            message: answers.text("Message"),
-                            unlock,
-                        }),
-                        Changelist => {
-                            let name = answers.text("Name (blank to remove)");
-                            Operation::Changelist {
-                                name: (!name.trim().is_empty()).then_some(name),
-                            }
-                        }
-                        Rename => Operation::Rename {
-                            name: answers.text("Name"),
-                        },
-                        Resolve(choice) => Operation::Resolve(choice),
-                        _ => bail!("Invalid operation"),
-                    };
-                    this.run(operation, selection, window, cx);
-                    Ok(())
-                });
+                }
+                self.confirm_selection(command, selection, warning, window, cx)?;
             }
             _ => bail!("Unexpected selection"),
         }
+        Ok(())
+    }
+
+    pub(super) fn confirm_selection(
+        &mut self,
+        command: Command,
+        selection: Vec<Entry>,
+        mut warning: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        use Command::*;
+        ensure!(!selection.is_empty(), "Select one or more paths");
+        if matches!(command, Stash | Discard)
+            && selection.iter().any(|entry| entry.state == State::Replaced)
+        {
+            warning.push_str("Replacements are restored as file and property edits.\n\n");
+        }
+        let detail = format!("{warning}{}", selected_detail(&self.root.path, &selection));
+        let mut form = match command {
+            Unstage | UnstageAll => Form::new("Cancel SVN Scheduling", "Unstage")
+                .detail(format!("Keep working files on disk.\n{detail}")),
+            Delete => Form::new("Schedule Deletion", "Delete").detail(format!(
+                "This removes the selected versioned paths from disk.\n{detail}"
+            )),
+            Discard => Form::new("Discard Changes", "Discard").detail(format!(
+                "Save a backup stash before discarding these changes.\n{detail}"
+            )),
+            Stash => Form::new("Stash Changes", "Stash")
+                .detail(detail)
+                .field("Message", self.commit.read(cx).text(cx)),
+            Rename => Form::new("Rename", "Rename").detail(detail).field(
+                "Name",
+                selection
+                    .first()
+                    .context("Select an item")?
+                    .path
+                    .file_name()
+                    .context("Missing name")?
+                    .to_string_lossy(),
+            ),
+            Changelist => Form::new("Set Changelist", "Apply")
+                .detail(detail)
+                .field("Name (blank to remove)", ""),
+            Resolve(choice) => {
+                ensure!(
+                    choice == Resolution::Working || selection.iter().all(Entry::can_resolve_side),
+                    "Mine and Theirs require text-only conflicts."
+                );
+                Form::new("Resolve Conflict", "Resolve").detail(format!(
+                    "Resolve using {choice:?} after saving a backup.\n{detail}"
+                ))
+            }
+            _ => bail!("Invalid selection"),
+        };
+        let count = selection
+            .iter()
+            .filter(|entry| entry.local_lock.is_some())
+            .count();
+        let release = format!(
+            "Verify and release {} held by this working copy",
+            count_label(count, "lock")
+        );
+        let offer_release = count > 0 && matches!(command, Stash | Discard);
+        if offer_release {
+            let options = self.previous_options(cx);
+            let previous = if command == Stash {
+                options.unlock_stash
+            } else {
+                options.unlock_discard
+            };
+            form = form
+                .check(release.clone(), previous.unwrap_or(command == Discard))
+                .check(REMEMBER_CHOICE, previous.is_some());
+        }
+        self.ask(form, window, cx, move |this, mut answers, window, cx| {
+            let unlock = offer_release && answers.checked(&release);
+            if offer_release {
+                this.remember_option(
+                    |previous| {
+                        let preference = answers.checked(REMEMBER_CHOICE).then_some(unlock);
+                        if command == Stash {
+                            previous.unlock_stash = preference;
+                        } else {
+                            previous.unlock_discard = preference;
+                        }
+                    },
+                    cx,
+                );
+            }
+            let operation = match command {
+                Unstage | UnstageAll => Operation::Unstage,
+                Delete => Operation::Delete,
+                Discard => Operation::Revert { unlock },
+                Stash => Operation::Stash(StashAction::Create {
+                    message: answers.text("Message"),
+                    unlock,
+                }),
+                Changelist => {
+                    let name = answers.text("Name (blank to remove)");
+                    Operation::Changelist {
+                        name: (!name.trim().is_empty()).then_some(name),
+                    }
+                }
+                Rename => Operation::Rename {
+                    name: answers.text("Name"),
+                },
+                Resolve(choice) => Operation::Resolve(choice),
+                _ => bail!("Invalid operation"),
+            };
+            this.run(operation, selection, window, cx);
+            Ok(())
+        });
         Ok(())
     }
 
@@ -1955,9 +2169,42 @@ impl Browser {
         );
     }
 
+    fn simple_commit(&self, selection: &[Entry]) -> bool {
+        if !self.panel_open
+            || self.page != Page::Changes
+            || self.settings.update_after_commit
+            || selection.is_empty()
+            || selection.len() != self.checked.len()
+        {
+            return false;
+        }
+        let displayed = self
+            .tree
+            .rows
+            .iter()
+            .filter_map(|row| row.entry.as_ref().map(|entry| &entry.path))
+            .collect::<std::collections::BTreeSet<_>>();
+        selection.iter().all(|entry| {
+            displayed.contains(&entry.path)
+                && self.checked.contains(&entry.path)
+                && entry.versioned
+                && !entry.directory
+                && !entry.external
+                && !entry.switched
+                && !entry.copied
+                && entry.state == State::Modified
+                && !entry.properties.changed()
+                && entry.conflict.is_none()
+                && !entry.incoming.changed()
+                && entry.partner().is_none()
+                && entry.local_lock.is_none()
+                && entry.remote_lock.is_none()
+        })
+    }
+
     pub fn review_renames(
         &mut self,
-        pairs: Vec<RenamePair>,
+        mut pairs: Vec<RenamePair>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1975,13 +2222,49 @@ impl Browser {
             Form::new("Schedule Selected Changes", "Schedule")
         };
         let mut detail = selected_detail(&self.root.path, &selection);
+        if commit {
+            let repo = self.repository.read(cx);
+            if repo.remote_failure {
+                detail.push_str("\n\nLast server check failed.");
+            } else if repo.snapshot.incoming {
+                detail.push_str("\n\nIncoming changes available.");
+            }
+        }
         let mut additional = std::collections::BTreeMap::new();
-        if !commit {
+        if !commit && !pairs.is_empty() {
             let selected = selection
                 .iter()
                 .map(|entry| &entry.path)
                 .collect::<std::collections::BTreeSet<_>>();
+            pairs.retain(|pair| {
+                selected.contains(&pair.source) || selected.contains(&pair.destination)
+            });
             let entries = &self.repository.read(cx).snapshot.entries;
+            let excluded = match self.exclusions() {
+                Ok(excluded) => excluded,
+                Err(error) => {
+                    self.message(true, error.to_string(), cx);
+                    return;
+                }
+            };
+            if entries.iter().any(|entry| {
+                entry.omitted_children.is_some()
+                    || (!self.settings.unversioned
+                        && entry.directory
+                        && entry.state == State::Unversioned)
+                    || ((entry.is_move_source() || entry.is_move_destination())
+                        && !selected.contains(&entry.path)
+                        && excluded.is_match(
+                            entry
+                                .path
+                                .strip_prefix(&self.root.path)
+                                .unwrap_or(&entry.path),
+                        ))
+            }) {
+                for pair in &mut pairs {
+                    pair.recommended = false;
+                }
+            }
             for path in pairs
                 .iter()
                 .flat_map(|pair| [&pair.source, &pair.destination])
@@ -1993,8 +2276,27 @@ impl Browser {
                     additional.insert(path.clone(), entry.clone());
                 }
             }
+            if !pairs.is_empty() && pairs.iter().all(|pair| pair.recommended && pair.exact()) {
+                let endpoints = pairs
+                    .iter()
+                    .flat_map(|pair| [&pair.source, &pair.destination])
+                    .collect::<std::collections::BTreeSet<_>>();
+                if endpoints.len() == pairs.len() * 2
+                    && selected.is_subset(&endpoints)
+                    && endpoints.len() == selection.len() + additional.len()
+                {
+                    selection.extend(additional.into_values());
+                    self.run(
+                        Operation::StageExactMoves { renames: pairs },
+                        selection,
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+            }
             if !additional.is_empty() {
-                detail.push_str("\n\nChecking a suggested move also schedules its other path. Unchecked suggestions leave unselected paths alone.");
+                detail.push_str("\n\nChecking a move also schedules its other path.");
             }
         }
         form = form.detail(detail);
@@ -2009,10 +2311,12 @@ impl Browser {
                     .destination
                     .strip_prefix(&self.root.path)
                     .unwrap_or(&pair.destination);
-                let reason = if pair.source_hash == pair.destination_hash {
+                let reason = if pair.exact() {
                     "identical".to_string()
                 } else if pair.similarity == 0 {
-                    "same name".to_string()
+                    "same name only".to_string()
+                } else if pair.same_name() {
+                    format!("same name, {}% similar", pair.similarity)
                 } else {
                     format!("{}% similar", pair.similarity)
                 };
@@ -2026,8 +2330,8 @@ impl Browser {
                 )
             })
             .collect::<Vec<_>>();
-        for (label, _) in &options {
-            form = form.check(label, false);
+        for (label, pair) in &options {
+            form = form.move_choice(label, pair);
         }
         self.ask(form, window, cx, move |this, mut answers, window, cx| {
             let renames = options
@@ -2133,24 +2437,7 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut detail = format!(
-            "{} at r{}\n{} changes · {} potential conflicts",
-            plan.source,
-            plan.revision,
-            plan.changes.len(),
-            plan.conflicts.len()
-        );
-        for path in plan.changes.iter().take(100) {
-            detail.push_str(&format!(
-                "\n{}{}",
-                if plan.conflicts.contains(path) {
-                    "Conflict · "
-                } else {
-                    ""
-                },
-                path.display()
-            ));
-        }
+        let detail = merge_detail(&self.root.path, &plan);
         self.confirm(
             "Apply Merge to Working Copy?",
             "Merge",
@@ -2187,19 +2474,26 @@ impl Browser {
                 detail.push_str("\nUnlocked");
             }
             self.repository.update(cx, |repo, cx| {
-                repo.locks.remove(&entry.path);
-                if entry.local_lock.is_some() || entry.remote_lock.is_some() {
+                let locked = entry.local_lock.is_some() || entry.remote_lock.is_some();
+                if locked {
                     repo.locks.insert(entry.path.clone(), entry.clone());
+                    repo.unlocked_checks.remove(&entry.path);
+                } else {
+                    repo.locks.remove(&entry.path);
+                    repo.unlocked_checks.insert(entry.path.clone(), true);
                 }
-                if let Some(item) = repo
-                    .snapshot
-                    .entries
-                    .iter_mut()
-                    .find(|item| item.path == entry.path)
-                {
-                    item.remote_lock = entry.remote_lock.clone();
-                    item.local_lock = entry.local_lock.clone();
-                    item.remote_checked = true;
+                let entries = &mut repo.snapshot.entries;
+                match entries.binary_search_by(|item| item.path.cmp(&entry.path)) {
+                    Ok(index) => {
+                        if let Some(item) = entries.get_mut(index) {
+                            item.remote_lock = entry.remote_lock.clone();
+                            item.local_lock = entry.local_lock.clone();
+                            item.remote_checked = true;
+                            item.invalid_local_lock = false;
+                        }
+                    }
+                    Err(index) if locked => entries.insert(index, entry.clone()),
+                    Err(_) => {}
                 }
                 repo.version += 1;
                 cx.notify();
@@ -2328,6 +2622,7 @@ impl Browser {
             .context("Select a lock operation")?;
         if command == Command::ShowUnlocked {
             self.repository.update(cx, |repo, cx| {
+                repo.unlocked_checks.clear();
                 repo.locks = entries
                     .iter()
                     .filter(|entry| entry.remote_lock.is_some() || entry.local_lock.is_some())
@@ -2339,6 +2634,7 @@ impl Browser {
                     entry.remote_lock = lock.as_ref().and_then(|item| item.remote_lock.clone());
                     entry.local_lock = lock.and_then(|item| item.local_lock);
                     entry.remote_checked = true;
+                    entry.invalid_local_lock = false;
                 }
                 repo.snapshot.entries.extend(new_locks.into_values());
                 repo.snapshot
@@ -2356,7 +2652,7 @@ impl Browser {
         entries.retain(|entry| {
             entry.versioned
                 && !entry.directory
-                && !entry.conflicted
+                && entry.conflict.is_none()
                 && !entry.external
                 && !entry.switched
                 && !entry.copied
@@ -2794,9 +3090,98 @@ pub fn checkout(workspace: &mut Workspace, window: &mut Window, cx: &mut Context
     checkout_url(workspace, String::new(), window, cx);
 }
 
+fn load_preferences<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn save_preferences(path: &Path, options: &impl serde::Serialize) -> Result<()> {
+    use std::io::Write as _;
+    let folder = path.parent().context("Missing SVN data directory")?;
+    std::fs::create_dir_all(folder)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(folder)?;
+    temporary.write_all(&serde_json::to_vec(options)?)?;
+    temporary.persist(path)?;
+    Ok(())
+}
+
+impl Browser {
+    fn confirm_cleanup(
+        &mut self,
+        previous: svn::Cleanup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let form = Form::new("Clean Up Working Copy", "Clean Up")
+            .detail(format!(
+                "{}\nClose other SVN clients first. Server file locks are unaffected.",
+                self.root.path.display()
+            ))
+            .check("Break working copy locks", previous.break_locks)
+            .advanced()
+            .check("Repair timestamps", previous.repair_timestamps)
+            .check("Vacuum pristine copies", previous.vacuum)
+            .check("Clear DAV cache", previous.clear_cache)
+            .check("Include externals", previous.include_externals);
+        self.ask(form, window, cx, |this, answers, window, cx| {
+            let cleanup = svn::Cleanup {
+                break_locks: answers.checked("Break working copy locks"),
+                repair_timestamps: answers.checked("Repair timestamps"),
+                clear_cache: answers.checked("Clear DAV cache"),
+                vacuum: answers.checked("Vacuum pristine copies"),
+                include_externals: answers.checked("Include externals"),
+            };
+            this.run(Operation::Cleanup(cleanup), vec![], window, cx);
+            Ok(())
+        });
+    }
+
+    pub(super) fn save_cleanup_options(&self, options: svn::Cleanup, cx: &mut Context<Self>) {
+        let path = paths::data_dir().join("svn/cleanup.json");
+        let save = cx.background_spawn(async move { save_preferences(&path, &options) });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = save.await {
+                this.update(cx, |this, cx| {
+                    this.message(
+                        true,
+                        format!("Cleanup complete. Could not save options. {error:#}"),
+                        cx,
+                    );
+                })
+                .log_err();
+            }
+        })
+        .detach();
+    }
+}
+
+#[test]
+fn cleanup_preferences_are_shared_and_exclude_externals_initially() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let file = directory.path().join("cleanup.json");
+    let initial: svn::Cleanup = load_preferences(&file)?;
+    assert!(
+        initial.break_locks && initial.repair_timestamps && initial.vacuum && initial.clear_cache
+    );
+    assert!(!initial.include_externals);
+    let previous = svn::Cleanup {
+        break_locks: false,
+        repair_timestamps: false,
+        vacuum: false,
+        clear_cache: false,
+        include_externals: true,
+    };
+    save_preferences(&file, &previous)?;
+    assert_eq!(load_preferences::<svn::Cleanup>(&file)?, previous);
+    Ok(())
+}
+
 const REMEMBER_CHECKOUT: &str = "Remember URL, parent folder, revision and externals";
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct CheckoutOptions {
     url: Option<String>,
@@ -2805,12 +3190,34 @@ struct CheckoutOptions {
     include_externals: bool,
 }
 
+impl Default for CheckoutOptions {
+    fn default() -> Self {
+        Self {
+            url: None,
+            parent: String::new(),
+            revision: None,
+            include_externals: true,
+        }
+    }
+}
+
 impl CheckoutOptions {
     fn load(path: &Path) -> Result<Self> {
-        match std::fs::read(path) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(error.into()),
+        let previous: Self = load_preferences(path)?;
+        Ok(if previous.parent.is_empty() {
+            Self::default()
+        } else {
+            previous
+        })
+    }
+
+    fn destination_parent(&self) -> String {
+        if self.parent.is_empty() {
+            dirs::document_dir()
+                .map(|folder| folder.display().to_string())
+                .unwrap_or_default()
+        } else {
+            self.parent.clone()
         }
     }
 
@@ -2822,7 +3229,6 @@ impl CheckoutOptions {
         revision: Revision,
         include_externals: bool,
     ) -> Result<()> {
-        use std::io::Write as _;
         let options = if remembered {
             Self {
                 url: svn::history_url(url),
@@ -2841,12 +3247,7 @@ impl CheckoutOptions {
         } else {
             Self::default()
         };
-        let folder = path.parent().context("Missing SVN data directory")?;
-        std::fs::create_dir_all(folder)?;
-        let mut temporary = tempfile::NamedTempFile::new_in(folder)?;
-        temporary.write_all(&serde_json::to_vec(&options)?)?;
-        temporary.persist(path)?;
-        Ok(())
+        save_preferences(path, &options)
     }
 }
 
@@ -2856,6 +3257,11 @@ fn checkout_preferences_are_optional_and_omit_credentials() -> Result<()> {
     let file = directory.path().join("checkout.json");
     let root = directory.path().join("copy");
     let url = "https://example.test/svn/repo";
+    let initial = CheckoutOptions::load(&file)?;
+    assert!(initial.include_externals);
+    if let Some(documents) = dirs::document_dir() {
+        assert_eq!(Path::new(&initial.destination_parent()), documents);
+    }
     CheckoutOptions::save(&file, true, url, &root, Revision::Number(42), true)?;
     let stored = CheckoutOptions::load(&file)?;
     assert_eq!(stored.url.as_deref(), Some(url));
@@ -2877,7 +3283,7 @@ fn checkout_preferences_are_optional_and_omit_credentials() -> Result<()> {
         cleared.url.is_none()
             && cleared.parent.is_empty()
             && cleared.revision.is_none()
-            && !cleared.include_externals
+            && cleared.include_externals
     );
     Ok(())
 }
@@ -2934,7 +3340,7 @@ pub fn checkout_url(
                             .to_owned(),
                     )
                     .field("Repository URL", url)
-                    .field(dialog::DESTINATION, previous.parent)
+                    .field(dialog::DESTINATION, previous.destination_parent())
                     .field(
                         "Revision",
                         previous
@@ -2943,10 +3349,7 @@ pub fn checkout_url(
                             .map(|revision| revision.to_string())
                             .unwrap_or_else(|| "HEAD".into()),
                     )
-                    .check(
-                        "Include externals",
-                        !new_branch && previous.include_externals,
-                    )
+                    .check("Include externals", previous.include_externals)
                     .check(REMEMBER_CHECKOUT, remembered)
                     .show(workspace, window, cx),
             )

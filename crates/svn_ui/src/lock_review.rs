@@ -18,7 +18,7 @@ use std::{
 };
 use svn::{Entry, LockState};
 use ui::{
-    Checkbox, ColumnWidthConfig, ResizableColumnsState, Table, TableInteractionState,
+    Checkbox, ColumnWidthConfig, ContextMenu, ResizableColumnsState, Table, TableInteractionState,
     TableResizeBehavior, prelude::*,
 };
 use util::ResultExt as _;
@@ -147,6 +147,79 @@ pub(super) fn selectable(entry: &Entry) -> bool {
         && !entry.directory
         && !entry.external
         && !entry.switched
+}
+
+fn row_targets(browser: &Browser, path: &Path, cx: &App) -> Vec<(Command, Vec<Entry>)> {
+    let repo = browser.repository.read(cx);
+    if !browser.active || repo.job.is_some() {
+        return Vec::new();
+    }
+    let Some(entry) = repo.locks.get(path).filter(|entry| selectable(entry)) else {
+        return Vec::new();
+    };
+    if browser.lock_selection.contains_key(path) {
+        return [(Command::Unlock, false), (Command::Break, true)]
+            .into_iter()
+            .filter_map(|(command, force)| {
+                let targets = browser.selected_locks(force, cx);
+                (!targets.is_empty()).then_some((command, targets))
+            })
+            .collect();
+    }
+    let command = match entry.lock_state() {
+        LockState::Here => Command::Unlock,
+        LockState::Elsewhere | LockState::Stolen => Command::Break,
+        _ => return Vec::new(),
+    };
+    vec![(command, vec![entry.clone()])]
+}
+
+pub(super) fn row_menu(
+    mut menu: ContextMenu,
+    browser: &WeakEntity<Browser>,
+    path: &Path,
+    cx: &App,
+) -> ContextMenu {
+    let Some(entity) = browser.upgrade() else {
+        return menu;
+    };
+    for (command, entries) in row_targets(entity.read(cx), path, cx) {
+        let label = if command == Command::Unlock {
+            "Unlock"
+        } else {
+            "Break Other Locks"
+        };
+        let browser = browser.clone();
+        menu = menu.entry(
+            format!("{label} ({})…", entries.len()),
+            None,
+            move |window, cx| {
+                let Some(entity) = browser.upgrade() else {
+                    return;
+                };
+                entity.update(cx, |browser, cx| {
+                    let repo = browser.repository.read(cx);
+                    if !browser.active || repo.job.is_some() {
+                        return;
+                    }
+                    if entries.iter().any(|entry| {
+                        !repo.locks.get(&entry.path).is_some_and(|current| {
+                            selectable(current)
+                                && current.lock_state() == entry.lock_state()
+                                && current.remote_lock == entry.remote_lock
+                        })
+                    }) {
+                        browser.message(true, "Locks changed. Refresh and try again.".into(), cx);
+                        return;
+                    }
+                    if let Err(error) = browser.lock_dialog(command, entries.clone(), window, cx) {
+                        browser.message(true, format!("{error:#}"), cx);
+                    }
+                });
+            },
+        );
+    }
+    menu
 }
 
 fn label(state: LockState) -> &'static str {
@@ -328,7 +401,9 @@ impl LockReview {
             return;
         };
         browser.update(cx, |browser, cx| {
-            if !browser.active || browser.repository.read(cx).job.is_some() {
+            if !browser.active
+                || (command != Command::Refresh && browser.repository.read(cx).job.is_some())
+            {
                 return;
             }
             match command {
@@ -386,10 +461,10 @@ impl LockReview {
                     .display()
                     .to_string();
                 let entry = repository.locks.get(path);
-                let state = if repository.remote_failure || repository.last_remote.is_none() {
-                    LockState::Unknown
-                } else {
-                    entry.map_or(LockState::Free, Entry::lock_state)
+                let state = match entry {
+                    Some(entry) => entry.lock_state(),
+                    None if repository.verified_unlocked(path) => LockState::Free,
+                    None => LockState::Unknown,
                 };
                 let lock = entry
                     .and_then(|entry| entry.remote_lock.as_ref().or(entry.local_lock.as_ref()));
@@ -446,7 +521,7 @@ impl LockReview {
                         )
                         .into_any_element()
                 };
-                Some(vec![
+                let cells = [
                     h_flex()
                         .w_full()
                         .gap_1()
@@ -470,7 +545,62 @@ impl LockReview {
                         lock.map(|lock| lock.comment.clone()).unwrap_or_default(),
                         Color::Default,
                     ),
-                ])
+                ];
+                Some(
+                    cells
+                        .into_iter()
+                        .enumerate()
+                        .map(|(column, cell)| {
+                            let path = path.clone();
+                            let browser = self.browser.clone();
+                            ui::right_click_menu((
+                                "svn-lock-context",
+                                index * HEADERS.len() + column,
+                            ))
+                            .trigger(move |_, _, _| div().size_full().child(cell))
+                            .menu(move |window, cx| {
+                                ContextMenu::build(window, cx, |menu, _, cx| {
+                                    let menu = row_menu(menu, &browser, &path, cx);
+                                    let Some(entity) = browser.upgrade() else {
+                                        return menu;
+                                    };
+                                    let repo = entity.read(cx).repository.read(cx);
+                                    let entry = repo.locks.get(&path).cloned().or_else(|| {
+                                        let files = entity.read(cx).lock_files.as_ref()?;
+                                        files
+                                            .binary_search_by(|entry| entry.path.cmp(&path))
+                                            .ok()
+                                            .and_then(|index| files.get(index))
+                                            .cloned()
+                                    });
+                                    let mut actions = vec![("Check File Lock", Command::CheckLock)];
+                                    if entry.as_ref().is_some_and(|item| {
+                                        item.lock_state() == LockState::Free
+                                            && item.versioned
+                                            && !item.switched
+                                            && !item.external
+                                    }) {
+                                        actions.push(("Lock…", Command::Lock));
+                                    }
+                                    let row = crate::tree::Row::path(
+                                        path.clone(),
+                                        entry,
+                                        false,
+                                        0,
+                                        false,
+                                    );
+                                    crate::commands::menu_entries(
+                                        menu,
+                                        &browser,
+                                        &Some(row),
+                                        &actions,
+                                    )
+                                })
+                            })
+                            .into_any_element()
+                        })
+                        .collect(),
+                )
             })
             .collect()
     }
@@ -544,13 +674,13 @@ impl Render for LockReview {
                 "unlock-local",
                 format!("Unlock ({here})…"),
                 Command::Unlock,
-                here == 0 || repository.remote_failure,
+                here == 0,
             ))
             .child(action(
                 "unlock-other",
                 format!("Break Other Locks ({others})…"),
                 Command::Break,
-                others == 0 || repository.remote_failure,
+                others == 0,
             ))
             .child(action(
                 "unlock-unchanged",
@@ -710,6 +840,10 @@ async fn exercise_review(cx: &mut gpui::TestAppContext) -> Result<()> {
     let file = browser.update(cx, |browser, cx| {
         assert!(browser.selected_locks(false, cx).is_empty());
         assert_eq!(browser.selected_locks(true, cx).len(), 1);
+        let here = row_targets(browser, &root.join("own.txt"), cx);
+        assert!(matches!(here.as_slice(), [(Command::Unlock, files)] if files.len() == 1));
+        let other = row_targets(browser, &root.join("elsewhere.txt"), cx);
+        assert!(matches!(other.as_slice(), [(Command::Break, files)] if files.len() == 1));
         browser.repository.update(cx, |repo, cx| {
             let entry = repo
                 .locks
@@ -734,6 +868,57 @@ async fn exercise_review(cx: &mut gpui::TestAppContext) -> Result<()> {
     cx.run_until_parked();
     assert_eq!(view.read_with(cx, |view, _| view.rows.len()), 3);
     browser.update_in(cx, |browser, window, cx| {
+        browser.switch_page(Page::Log, false, window, cx)
+    });
+    cx.run_until_parked();
+    let start = cx.update(|_, cx| cx.global::<Registry>().test_requests.len());
+    view.update_in(cx, |view, window, cx| {
+        view.command(Command::Refresh, window, cx)
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let requests = &cx.global::<Registry>().test_requests;
+        let mut operations = requests
+            .iter()
+            .skip(start)
+            .map(|request| &request.operation);
+        assert!(
+            matches!(operations.next(), Some(svn::Operation::Status(options)) if options.remote)
+        );
+        assert!(operations.any(|operation| matches!(
+            operation,
+            svn::Operation::LockTargets {
+                changes_only: false,
+                ..
+            }
+        )));
+    });
+    let start = cx.update(|_, cx| cx.global::<Registry>().test_requests.len());
+    view.update_in(cx, |view, window, cx| {
+        browser.update(cx, |browser, cx| browser.refresh(false, window, cx));
+        view.command(Command::Refresh, window, cx);
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(400));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let mut operations = cx
+            .global::<Registry>()
+            .test_requests
+            .iter()
+            .skip(start)
+            .map(|request| &request.operation);
+        assert!(
+            matches!(operations.next(), Some(svn::Operation::Status(options)) if !options.remote)
+        );
+        assert!(
+            matches!(operations.next(), Some(svn::Operation::Status(options)) if options.remote)
+        );
+        assert!(
+            operations.any(|operation| matches!(operation, svn::Operation::LockTargets { .. }))
+        );
+    });
+    browser.update_in(cx, |browser, window, cx| {
         browser.switch_page(Page::Changes, false, window, cx)
     });
     cx.run_until_parked();
@@ -746,6 +931,8 @@ async fn exercise_review(cx: &mut gpui::TestAppContext) -> Result<()> {
     cx.run_until_parked();
     view.read_with(cx, |view, cx| {
         assert_eq!(view.rows.len(), 1);
+        let groups = row_targets(browser.read(cx), &root.join("own.txt"), cx);
+        assert!(matches!(groups.as_slice(), [(Command::Unlock, here), (Command::Break, other)] if here.len() == 1 && other.len() == 1));
         assert_eq!(
             browser
                 .read(cx)
@@ -753,6 +940,20 @@ async fn exercise_review(cx: &mut gpui::TestAppContext) -> Result<()> {
                 .as_deref(),
             Some("2 selected · 1 hidden by filter")
         );
+    });
+    let check_own = |fail, cx: &mut gpui::VisualTestContext| {
+        browser.update_in(cx, |browser, window, cx| {
+            cx.global_mut::<Registry>().test_lock_failure = fail;
+            let row = crate::tree::Row::path(root.join("own.txt"), None, false, 0, false);
+            browser.command(Command::CheckLock, Some(row), window, cx);
+        });
+        cx.run_until_parked();
+    };
+    check_own(true, cx);
+    browser.read_with(cx, |browser, cx| {
+        assert!(row_targets(browser, &root.join("own.txt"), cx).is_empty());
+        assert!(browser.selected_locks(false, cx).is_empty());
+        assert_eq!(browser.selected_locks(true, cx).len(), 1);
     });
     view.update_in(cx, |view, window, cx| {
         view.filter
@@ -777,6 +978,16 @@ async fn exercise_review(cx: &mut gpui::TestAppContext) -> Result<()> {
                     .all(|entry| entry.lock_state() == LockState::Unknown)
         }));
     });
+    check_own(false, cx);
+    browser.read_with(cx, |browser, cx| {
+        assert!(matches!(
+            row_targets(browser, &root.join("own.txt"), cx).as_slice(),
+            [(Command::Unlock, _)]
+        ));
+        assert!(row_targets(browser, &root.join("elsewhere.txt"), cx).is_empty());
+    });
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
     view.update_in(cx, |view, window, cx| {
         cx.global_mut::<Registry>().test_lock_failure = false;
         view.command(Command::Refresh, window, cx);

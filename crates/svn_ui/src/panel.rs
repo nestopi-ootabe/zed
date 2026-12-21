@@ -20,6 +20,8 @@ pub(crate) struct SvnPanel {
     current: Option<Entity<Browser>>,
     displayed: bool,
     panel_open: bool,
+    pub(super) session: Option<std::rc::Rc<crate::session::Session>>,
+    pub(super) pending_parent: bool,
     outside_working_copy: bool,
     _subscriptions: Vec<Subscription>,
     project_panel_subscriptions: Vec<Subscription>,
@@ -70,6 +72,8 @@ impl SvnPanel {
             current: None,
             displayed: false,
             panel_open: false,
+            session: None,
+            pending_parent: false,
             outside_working_copy: false,
             project_panel_subscriptions: Vec::new(),
             name_subscriptions: Vec::new(),
@@ -105,7 +109,9 @@ impl SvnPanel {
             && window.is_window_active()
             && (self.panel_open || !self.outside_working_copy);
         if let Some(current) = &self.current {
-            current.update(cx, |browser, cx| browser.set_active(active, window, cx));
+            current.update(cx, |browser, cx| {
+                browser.set_panel_open(self.panel_open, active, window, cx);
+            });
         }
     }
 
@@ -144,6 +150,7 @@ impl SvnPanel {
         roots: Vec<Root>,
         path: Option<(project::WorktreeId, PathBuf)>,
         displayed: bool,
+        initial: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -164,7 +171,18 @@ impl SvnPanel {
             };
             browsers.push(browser);
         }
+        if let Some(previous) = &self.current
+            && !browsers.contains(previous)
+        {
+            previous.update(cx, |browser, cx| {
+                browser.set_active(false, window, cx);
+                browser.gutter.clear(cx);
+                browser.credentials = None;
+            });
+            self.current = None;
+        }
         self.browsers = browsers;
+        cx.notify();
         self.name_subscriptions.clear();
         if self.browsers.len() > 1 {
             for browser in &self.browsers {
@@ -185,7 +203,18 @@ impl SvnPanel {
         if path.is_some() {
             self.outside_working_copy = active.is_none();
         }
-        let index = active
+        let restored = self
+            .session
+            .as_ref()
+            .filter(|_| initial || self.current.is_none())
+            .and_then(|state| state.saved.borrow().selected.clone())
+            .and_then(|path| {
+                self.browsers
+                    .iter()
+                    .position(|browser| browser.read(cx).root.path == path)
+            });
+        let index = restored
+            .or(active)
             .or_else(|| {
                 self.browsers
                     .iter()
@@ -194,7 +223,9 @@ impl SvnPanel {
             .unwrap_or_default();
         self.select(index, window, cx);
         self.set_displayed(displayed, window, cx);
-        self.follow_file(path, window, cx);
+        if restored.is_none() || restored == active {
+            self.follow_file(path, window, cx);
+        }
     }
 
     pub fn connect_project_panel(
@@ -279,6 +310,10 @@ impl SvnPanel {
         if Some(&next) == self.current.as_ref() {
             return;
         }
+        if let Some(state) = &self.session {
+            let path = next.read(cx).root.path.clone();
+            state.change(cx, |saved| saved.selected = Some(path));
+        }
         if let Some(old) = self.current.replace(next) {
             old.update(cx, |browser, cx| {
                 browser.set_active(false, window, cx);
@@ -319,11 +354,16 @@ impl Panel for SvnPanel {
         matches!(position, DockPosition::Left | DockPosition::Right)
     }
     fn set_position(&mut self, position: DockPosition, _: &mut Window, cx: &mut Context<Self>) {
+        let side = match position {
+            DockPosition::Left => settings::DockSide::Left,
+            DockPosition::Right => settings::DockSide::Right,
+            DockPosition::Bottom => return,
+        };
         settings::update_settings_file(
             self.project.read(cx).fs().clone(),
             cx,
             move |settings, _| {
-                settings.svn.get_or_insert_default().dock = Some(position.into());
+                settings.svn.get_or_insert_default().dock = Some(side);
             },
         );
     }
@@ -374,7 +414,6 @@ impl Render for SvnPanel {
             .key_context("SvnPanel")
             .track_focus(&self.focus)
             .on_action(page!(ShowChanges, Changes))
-            .on_action(page!(ShowFiles, Files))
             .on_action(page!(Log, Log))
             .on_action(page!(Stashes, Stashes))
             .on_action(page!(CheckLocks, Locks))
@@ -402,6 +441,24 @@ impl Render for SvnPanel {
                     browser.update(cx, |browser, cx| browser.key_down(event, window, cx));
                 }
             }))
+            .when(self.pending_parent, |panel| {
+                panel.child(
+                    v_flex()
+                        .p_2()
+                        .gap_1()
+                        .child(
+                            Label::new("Parent working copy requires approval")
+                                .size(LabelSize::Small),
+                        )
+                        .child(
+                            Button::new("enable-parent", "Review Parent Access…")
+                                .style(ButtonStyle::Outlined)
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(crate::DetectWorkingCopy), cx)
+                                }),
+                        ),
+                )
+            })
             .when(self.browsers.len() > 1, |panel| {
                 panel.child(h_flex().flex_wrap().gap_1().p_1().children(
                     self.browsers.iter().enumerate().map(|(index, browser)| {
@@ -471,7 +528,7 @@ impl project_panel::ProjectEntryExtension for EntryExtension {
         let Some(entry) = entry else {
             return change.map(|_| ui::Indicator::dot().color(Color::Accent).into_any_element());
         };
-        let label = if entry.conflicted {
+        let label = if entry.conflict.is_some() {
             "C"
         } else if entry.partner().is_some() {
             if entry.content_matches_base == Some(false) {
@@ -487,7 +544,7 @@ impl project_panel::ProjectEntryExtension for EntryExtension {
             entry.state.label()
         };
         let color = match entry.state {
-            _ if entry.conflicted => Color::Error,
+            _ if entry.conflict.is_some() => Color::Error,
             _ if entry.partner().is_some() || label == "M" => Color::Warning,
             State::Modified | State::Merged | State::Replaced => Color::Warning,
             State::Added | State::Unversioned => Color::Success,
@@ -566,7 +623,7 @@ impl project_panel::ProjectEntryExtension for EntryExtension {
         let row = Some(crate::tree::Row::path(path, entry, directory, 0, false));
         let browser = browser.downgrade();
         menu.submenu("SVN", move |menu, _, _| {
-            let mut entries = vec![("Show in SVN Files", Command::ShowFiles)];
+            let mut entries = Vec::new();
             if versioned {
                 entries.extend([
                     ("Compare with BASE", Command::Diff),

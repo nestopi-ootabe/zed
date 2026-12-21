@@ -8,7 +8,7 @@ pub struct SvnSettings {
     pub auto_refresh: bool,
     pub gutter: bool,
     pub auto_check_locks: bool,
-    pub auto_check_incoming: bool,
+    pub auto_check_incoming: Option<bool>,
     pub interval: u32,
     pub button: bool,
     pub dock: DockPosition,
@@ -21,7 +21,6 @@ pub struct SvnSettings {
     pub template: String,
     pub exclusions: Vec<String>,
     pub lock_on_edit: SvnLockOnEdit,
-    pub xl_compare: Option<String>,
 }
 
 impl Settings for SvnSettings {
@@ -33,14 +32,14 @@ impl Settings for SvnSettings {
             auto_refresh: settings.auto_refresh.unwrap_or(true),
             gutter: settings.gutter.unwrap_or(true),
             auto_check_locks: settings.auto_check_locks.unwrap_or(false),
-            auto_check_incoming: settings.auto_check_incoming.unwrap_or(false),
+            auto_check_incoming: settings.auto_check_incoming,
             interval: settings
                 .remote_interval_seconds
                 .unwrap_or(300)
                 .clamp(30, 86_400),
             button: settings.button.unwrap_or(true),
             dock: match settings.dock {
-                Some(settings::DockPosition::Right) => DockPosition::Right,
+                Some(settings::DockSide::Right) => DockPosition::Right,
                 _ => DockPosition::Left,
             },
             width: settings.default_width.unwrap_or(340).clamp(220, 1200),
@@ -52,7 +51,6 @@ impl Settings for SvnSettings {
             template: settings.commit_template.unwrap_or_default(),
             exclusions: settings.commit_exclusions.unwrap_or_default(),
             lock_on_edit: settings.lock_on_edit.unwrap_or_default(),
-            xl_compare: settings.xl_compare_path,
         }
     }
 }

@@ -136,6 +136,24 @@ pub struct RenamePair {
     pub source_hash: [u8; 32],
     pub destination_hash: [u8; 32],
     pub similarity: u8,
+    pub recommended: bool,
+    pub source_properties: [u8; 32],
+    pub destination_properties: [u8; 32],
+}
+
+impl RenamePair {
+    pub fn exact(&self) -> bool {
+        self.source_hash == self.destination_hash
+    }
+
+    pub fn same_name(&self) -> bool {
+        self.source
+            .file_name()
+            .zip(self.destination.file_name())
+            .is_some_and(|(from, to)| {
+                from.to_string_lossy().to_lowercase() == to.to_string_lossy().to_lowercase()
+            })
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -155,6 +173,7 @@ pub struct StashCopy {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StashSummary {
     pub id: String,
+    pub manual: bool,
     pub message: String,
     pub created_millis: u64,
     pub revision: i32,
@@ -198,6 +217,7 @@ pub struct StashItem {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum StashAction {
     List,
+    Preview,
     Create {
         message: String,
         unlock: bool,
@@ -228,9 +248,11 @@ pub enum StashAction {
 pub struct MergePlan {
     pub source: String,
     pub revision: i32,
+    pub destination: String,
+    pub destination_revision: i32,
     pub fingerprint: Vec<u8>,
-    pub changes: Vec<PathBuf>,
-    pub conflicts: Vec<PathBuf>,
+    pub changes: BTreeMap<PathBuf, State>,
+    pub conflicts: BTreeSet<PathBuf>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -289,11 +311,18 @@ pub enum Operation {
         staging: bool,
     },
     Commit(CommitOptions),
+    PreviewUpdate {
+        revision: i32,
+    },
     Update {
         revision: Revision,
         include_externals: bool,
+        approved: Option<[u8; 32]>,
     },
     Stage {
+        renames: Vec<RenamePair>,
+    },
+    StageExactMoves {
         renames: Vec<RenamePair>,
     },
     Unstage,
@@ -303,6 +332,10 @@ pub enum Operation {
     Delete,
     Revert {
         unlock: bool,
+    },
+    DiscardWithoutBackup {
+        unlock: bool,
+        fingerprint: String,
     },
     RevertHunk {
         path: PathBuf,
@@ -372,10 +405,12 @@ impl Operation {
                     ..
                 }
                 | Self::Commit(_)
+                | Self::PreviewUpdate { .. }
                 | Self::Update { .. }
                 | Self::Lock { .. }
                 | Self::Unlock(_)
                 | Self::Revert { unlock: true }
+                | Self::DiscardWithoutBackup { unlock: true, .. }
                 | Self::Stash(StashAction::Create { unlock: true, .. })
                 | Self::Checkout { .. }
                 | Self::Branch { .. }
@@ -400,9 +435,10 @@ impl Operation {
                 | Self::ExpandSelection
                 | Self::RenameCandidates { .. }
                 | Self::PreviewMerge { .. }
+                | Self::PreviewUpdate { .. }
                 | Self::PreviewRestore { .. }
                 | Self::Ignore { preview: true, .. }
-                | Self::Stash(StashAction::List)
+                | Self::Stash(StashAction::List | StashAction::Preview)
         )
     }
 
@@ -415,6 +451,7 @@ impl Operation {
                 | Self::Unstage
                 | Self::Delete
                 | Self::Revert { .. }
+                | Self::DiscardWithoutBackup { .. }
                 | Self::Rename { .. }
                 | Self::RevertHunk { .. }
                 | Self::UndoHunk { .. }
@@ -423,7 +460,7 @@ impl Operation {
                 | Self::Restore(_)
                 | Self::Stash(StashAction::Create { .. } | StashAction::Apply { .. })
                 | Self::Checkout { .. }
-        )
+        ) || matches!(self, Self::Stage { renames } | Self::StageExactMoves { renames } if !renames.is_empty())
     }
 }
 
@@ -436,6 +473,11 @@ pub struct IgnorePreview {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Reply {
+    DiscardBackupFailed {
+        error: String,
+        selection: Vec<Entry>,
+        fingerprint: String,
+    },
     GlobalIgnores {
         path: PathBuf,
         fingerprint: String,
@@ -461,7 +503,17 @@ pub enum Reply {
     Expanded(Vec<Entry>),
     Preview(IgnorePreview),
     Merge(MergePlan),
+    Merged {
+        message: String,
+        paths: BTreeSet<PathBuf>,
+    },
     Restore(RestorePlan),
+    UpdatePreview {
+        revision: i32,
+        changes: usize,
+        fingerprint: [u8; 32],
+    },
+    StashReady,
     Stashes {
         stashes: Vec<StashSummary>,
         warnings: Vec<String>,
