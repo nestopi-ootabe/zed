@@ -135,6 +135,7 @@ Other entities can then register a callback to handle these events by doing `cx.
 ## Build guidelines
 
 - Use `./script/clippy` instead of `cargo clippy`
+- On Windows, after implementing and verifying a feature in this fork, ask once in chat whether to install the updated Zed My. Wait for an explicit yes before running `pwsh -NoProfile -File ./script/install-local.ps1` in the user's desktop session. If the user already gave a decision for this change, honor it. Let the script handle the close prompt and restart. Report whether installation succeeded, was cancelled, or failed.
 
 # Pull request hygiene
 
