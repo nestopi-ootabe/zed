@@ -68,6 +68,7 @@ try {
     $shell = New-Object -ComObject WScript.Shell
     $link = $shell.CreateShortcut("$menu\Zed My.lnk")
     Assert-InstallResult ($link.TargetPath -eq $executable) 'Wrong shortcut target'
+    Assert-InstallResult ($link.IconLocation -eq "$programs\Zed My\app-icon.ico,0") 'Wrong shortcut icon'
     Assert-InstallResult ($state.Prompts -eq 0 -and $state.Restarts -eq 0) 'A fresh install must not prompt or launch'
 
     $state.Running = $true

@@ -172,6 +172,10 @@ pub trait DbScope {
 
 impl DbScope for ReleaseChannel {
     fn scope_name(&self) -> &str {
+        // Keep Zed My's existing workspaces without migrating the official stable database.
+        if self.is_zed_my() {
+            return ReleaseChannel::Dev.dev_name();
+        }
         self.dev_name()
     }
 }

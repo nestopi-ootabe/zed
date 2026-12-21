@@ -43,8 +43,12 @@ if ($env:VCToolsVersion) {
 }
 
 Set-Location -LiteralPath $workspace
-$env:RELEASE_CHANNEL = 'dev'
-$env:ZED_RELEASE_CHANNEL = 'dev'
+$env:RELEASE_CHANNEL = 'stable'
+$env:ZED_RELEASE_CHANNEL = $env:RELEASE_CHANNEL
+$env:RELEASE_VERSION = & "$PSScriptRoot\..\get-crate-version.ps1" zed
+$env:ZED_MY_LOCAL_INSTALL = '1'
+# An upstream update would replace the local build with the official binaries.
+$env:ZED_UPDATE_EXPLANATION = 'Zed My はこのリポジトリの script/install-local.ps1 で更新してください。'
 $binaries = @{}
 $arguments = @(
     'build', '--locked', '--profile', 'release-fast', '--message-format=json-render-diagnostics'
@@ -66,6 +70,7 @@ if ($LASTEXITCODE -ne 0) {
 $output = Split-Path -Parent $binaries['zed']
 $files = @{
     'Zed.exe' = $binaries['zed']
+    'app-icon.ico' = "$workspace\crates\zed\resources\windows\app-icon.ico"
     'bin\zed.exe' = $binaries['cli']
     'bin\zed' = "$workspace\crates\zed\resources\windows\zed.sh"
     'tools\auto_update_helper.exe' = $binaries['auto-update-helper']

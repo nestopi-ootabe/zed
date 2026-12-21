@@ -43,6 +43,9 @@ pub static RELEASE_CHANNEL: LazyLock<ReleaseChannel> =
 /// The app identifier for the current release channel, Windows only.
 #[cfg(target_os = "windows")]
 pub fn app_identifier() -> &'static str {
+    if RELEASE_CHANNEL.is_zed_my() {
+        return RELEASE_CHANNEL.app_id();
+    }
     match *RELEASE_CHANNEL {
         ReleaseChannel::Dev => "Zed-Editor-Dev",
         ReleaseChannel::Nightly => "Zed-Editor-Nightly",
@@ -202,6 +205,11 @@ impl ReleaseChannel {
         !matches!(self, ReleaseChannel::Dev)
     }
 
+    /// Whether this is the local Windows installation alongside upstream stable.
+    pub fn is_zed_my(&self) -> bool {
+        cfg!(windows) && *self == Self::Stable && option_env!("ZED_MY_LOCAL_INSTALL") == Some("1")
+    }
+
     /// Returns the display name for this [`ReleaseChannel`].
     pub fn display_name(&self) -> &'static str {
         match self {
@@ -224,6 +232,9 @@ impl ReleaseChannel {
 
     /// Returns the platform-specific application ID for this release channel.
     pub fn app_id(&self) -> &'static str {
+        if self.is_zed_my() {
+            return "ZedMy.Zed";
+        }
         if cfg!(target_os = "windows") {
             // Must match the AppUserModelID on the Windows installer's shortcuts.
             match self {

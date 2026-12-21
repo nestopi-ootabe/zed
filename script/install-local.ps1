@@ -69,6 +69,7 @@ function New-ZedShortcut([string]$Shortcut, [string]$Executable) {
     }
     $link.TargetPath = $Executable
     $link.WorkingDirectory = Split-Path -Parent $Executable
+    $link.IconLocation = (Join-Path $link.WorkingDirectory 'app-icon.ico') + ',0'
     return $link
 }
 
