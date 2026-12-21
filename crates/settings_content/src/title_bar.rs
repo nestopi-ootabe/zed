@@ -134,6 +134,10 @@ pub struct TitleBarSettingsContent {
     ///
     /// Default: true
     pub show_project_items: Option<bool>,
+    /// Whether to show tabs for switching projects in this window.
+    ///
+    /// Default: true
+    pub show_project_tabs: Option<bool>,
     /// Whether to show the sign in button in the title bar.
     ///
     /// Default: true

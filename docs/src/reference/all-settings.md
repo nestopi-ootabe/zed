@@ -6449,6 +6449,7 @@ Run the {#action theme_selector::Toggle} action in the command palette to see a 
     "show_branch_name": true,
     "show_worktree_name": true,
     "show_project_items": true,
+    "show_project_tabs": true,
     "show_onboarding_banner": true,
     "show_user_picture": true,
     "show_user_menu": true,
@@ -6466,7 +6467,8 @@ Run the {#action theme_selector::Toggle} action in the command palette to see a 
 - `show_branch_status_icon`: Whether to show git status indicators on the branch icon in the titlebar
 - `show_branch_name`: Whether to show the branch name button in the titlebar
 - `show_worktree_name`: Whether to show the worktree name button in the titlebar
-- `show_project_items`: Whether to show the project host and name in the titlebar
+- `show_project_items`: Show the project host and name in the title bar. Turn this off to hide the Recent Projects button while keeping the project tabs.
+- `show_project_tabs`: Show project tabs when multi-workspace is enabled, even with the Threads sidebar closed. New projects open at the right end of the tab strip. Click a tab to switch projects, drag to reorder, or use `+` to add a project.
 - `show_onboarding_banner`: Whether to show onboarding banners in the titlebar
 - `show_user_picture`: Whether to show user picture in the titlebar
 - `show_user_menu`: Whether to show the user menu button in the titlebar (the one that displays your avatar by default and contains options like Settings, Keymap, Themes, etc.)

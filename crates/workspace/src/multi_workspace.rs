@@ -906,7 +906,7 @@ impl MultiWorkspace {
     pub fn restore_project_groups(
         &mut self,
         groups: Vec<SerializedProjectGroupState>,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         let mut restored: Vec<ProjectGroupState> = Vec::new();
         for SerializedProjectGroupState { key, expanded } in groups {
@@ -924,6 +924,8 @@ impl MultiWorkspace {
             }
         }
         self.project_groups = restored;
+        cx.emit(MultiWorkspaceEvent::ProjectGroupsChanged);
+        cx.notify();
     }
 
     pub fn replace_project_group(
@@ -1015,11 +1017,7 @@ impl MultiWorkspace {
         if index == 0 {
             return false;
         }
-        self.project_groups.swap(index - 1, index);
-        cx.emit(MultiWorkspaceEvent::ProjectGroupsChanged);
-        self.serialize(cx);
-        cx.notify();
-        true
+        self.move_project_group_to_index(index, index - 1, cx)
     }
 
     pub fn move_project_group_down(
@@ -1034,10 +1032,20 @@ impl MultiWorkspace {
         else {
             return false;
         };
-        if index + 1 >= self.project_groups.len() {
+        self.move_project_group_to_index(index, index + 1, cx)
+    }
+
+    pub fn move_project_group_to_index(
+        &mut self,
+        from: usize,
+        to: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if from == to || from >= self.project_groups.len() || to >= self.project_groups.len() {
             return false;
         }
-        self.project_groups.swap(index, index + 1);
+        let group = self.project_groups.remove(from);
+        self.project_groups.insert(to, group);
         cx.emit(MultiWorkspaceEvent::ProjectGroupsChanged);
         self.serialize(cx);
         cx.notify();

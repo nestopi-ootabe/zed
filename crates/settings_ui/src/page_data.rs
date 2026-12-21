@@ -4423,7 +4423,7 @@ fn window_and_layout_page() -> SettingsPage {
         ]
     }
 
-    fn title_bar_section() -> [SettingsPageItem; 13] {
+    fn title_bar_section() -> [SettingsPageItem; 14] {
         [
             SettingsPageItem::SectionHeader("Title Bar"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -4527,6 +4527,22 @@ fn window_and_layout_page() -> SettingsPage {
                             .title_bar
                             .get_or_insert_default()
                             .show_project_items = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Show Project Tabs",
+                description: "Show tabs for switching projects in this window.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("title_bar.show_project_tabs"),
+                    pick: |settings_content| {
+                        settings_content.title_bar.as_ref()?.show_project_tabs.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content.title_bar.get_or_insert_default().show_project_tabs = value;
                     },
                 }),
                 metadata: None,

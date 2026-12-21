@@ -2,6 +2,7 @@ mod application_menu;
 pub mod collab;
 mod onboarding_banner;
 mod plan_chip;
+mod project_tabs;
 mod update_version;
 
 use crate::application_menu::{ApplicationMenu, show_menus};
@@ -63,8 +64,7 @@ use zed_actions::OpenRemote;
 
 pub use onboarding_banner::restore_banner;
 
-const MAX_PROJECT_NAME_LENGTH: usize = 40;
-const MAX_BRANCH_NAME_LENGTH: usize = 40;
+const MAX_NAME_LENGTH: usize = 40;
 const MAX_SHORT_SHA_LENGTH: usize = 8;
 
 actions!(
@@ -250,8 +250,21 @@ impl Render for TitleBar {
         let is_git_enabled = ProjectSettings::get_global(cx).git.enabled.status;
 
         let show_menus = show_menus(cx);
+        let tabs_workspace = self
+            .multi_workspace
+            .as_ref()
+            .filter(|_| title_bar_settings.show_project_tabs)
+            .and_then(WeakEntity::upgrade)
+            .filter(|multi_workspace| multi_workspace.read(cx).multi_workspace_enabled(cx));
+        let name_limit = if tabs_workspace.is_some() {
+            // The project and branch buttons cannot shrink, so leave room for the tabs.
+            let width_in_rems = window.viewport_size().width / window.rem_size();
+            ((width_in_rems / 3.) as usize).clamp(5, MAX_NAME_LENGTH)
+        } else {
+            MAX_NAME_LENGTH
+        };
 
-        let mut children = <ArrayVec<_, 5>>::new();
+        let mut children = <ArrayVec<_, 6>>::new();
 
         let mut project_name = None;
         let mut repository = None;
@@ -325,52 +338,78 @@ impl Render for TitleBar {
             }
         }
 
+        let application_menu = self
+            .application_menu
+            .as_ref()
+            .filter(|menu| !show_menus && !menu.read(cx).is_empty())
+            .cloned();
+        // In accessible mode the menu is always expanded, so the controls must stay reachable.
+        let show_project_controls = application_menu.as_ref().is_none_or(|menu| {
+            !menu.update(cx, |menu, cx| menu.all_menus_shown(cx)) || cx.accessible_mode()
+        });
+        let restricted_mode = self.render_restricted_mode(cx);
+        let show_project_name = show_project_controls && title_bar_settings.show_project_items;
+        let git_controls = repository
+            .filter(|_| {
+                show_project_controls
+                    && is_git_enabled
+                    && (title_bar_settings.show_worktree_name
+                        || title_bar_settings.show_branch_name)
+            })
+            .and_then(|repository| {
+                self.render_worktree_and_branch(repository, linked_worktree_name, name_limit, cx)
+            });
+        let has_left_items = application_menu.is_some()
+            || restricted_mode.is_some()
+            || show_project_name
+            || git_controls.is_some();
         children.push(
             h_flex()
                 .h_full()
                 .gap_0p5()
-                .map(|title_bar| {
-                    let mut render_project_items = title_bar_settings.show_branch_name
-                        || title_bar_settings.show_project_items;
+                .children(application_menu)
+                .children(restricted_mode)
+                .when(show_project_name, |title_bar| {
                     title_bar
-                        .when_some(
-                            self.application_menu.clone().filter(|_| !show_menus),
-                            |title_bar, menu| {
-                                // Hide the project/branch items to make room when the
-                                // menu bar is expanded -- except in accessible mode,
-                                // where the menu bar is always expanded but those
-                                // controls must still remain reachable.
-                                render_project_items &= !menu
-                                    .update(cx, |menu, cx| menu.all_menus_shown(cx))
-                                    || cx.accessible_mode();
-                                title_bar.child(menu)
-                            },
-                        )
-                        .children(self.render_restricted_mode(cx))
-                        .when(render_project_items, |title_bar| {
-                            title_bar
-                                .when(title_bar_settings.show_project_items, |title_bar| {
-                                    title_bar
-                                        .children(self.render_project_host(cx))
-                                        .child(self.render_project_name(project_name, window, cx))
-                                })
-                                .when_some(
-                                    repository.filter(|_| is_git_enabled),
-                                    |title_bar, repository| {
-                                        title_bar.children(self.render_worktree_and_branch(
-                                            repository,
-                                            linked_worktree_name,
-                                            cx,
-                                        ))
-                                    },
-                                )
-                        })
+                        .children(self.render_project_host(cx))
+                        .child(self.render_project_name(project_name, name_limit, cx))
                 })
+                .children(git_controls)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .into_any_element(),
         );
 
-        children.push(self.render_collaborator_list(window, cx).into_any_element());
+        let collaborators = self.render_collaborator_list(window, cx).into_any_element();
+        if let Some(multi_workspace) = tabs_workspace {
+            if has_left_items {
+                children.push(
+                    div()
+                        .debug_selector(|| "project-tabs-separator".into())
+                        .flex_none()
+                        .w_px()
+                        .h(px(18.))
+                        .ml(px(8.))
+                        .mr(px(12.))
+                        .bg(cx.theme().colors().text.opacity(0.30))
+                        .into_any_element(),
+                );
+            }
+            let tabs = window.use_keyed_state(
+                ("project-tabs", multi_workspace.entity_id()),
+                cx,
+                |window, cx| project_tabs::ProjectTabs::new(&multi_workspace, window, cx),
+            );
+            children.push(tabs.into_any_element());
+            children.push(
+                div()
+                    .min_w_0()
+                    .max_w(gpui::relative(0.25))
+                    .child(collaborators)
+                    .into_any_element(),
+            );
+        } else {
+            children.push(collaborators);
+        }
 
         if title_bar_settings.show_onboarding_banner {
             if let Some(banner) = &self.banner {
@@ -814,7 +853,7 @@ impl TitleBar {
     fn render_project_name(
         &self,
         name: Option<SharedString>,
-        _: &mut Window,
+        name_limit: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let workspace = self.workspace.clone();
@@ -822,7 +861,7 @@ impl TitleBar {
         let is_project_selected = name.is_some();
 
         let display_name = if let Some(ref name) = name {
-            util::truncate_and_trailoff(name, MAX_PROJECT_NAME_LENGTH)
+            util::truncate_and_trailoff(name, name_limit)
         } else {
             "Open Recent Project".to_string()
         };
@@ -947,6 +986,7 @@ impl TitleBar {
         &self,
         repository: Entity<project::git_store::Repository>,
         linked_worktree_name: Option<SharedString>,
+        name_limit: usize,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let workspace = self.workspace.upgrade()?;
@@ -960,7 +1000,7 @@ impl TitleBar {
                 .branch
                 .as_ref()
                 .map(|branch| branch.name())
-                .map(|name| util::truncate_and_trailoff(name, MAX_BRANCH_NAME_LENGTH))
+                .map(|name| util::truncate_and_trailoff(name, name_limit))
                 .or_else(|| {
                     repo.head_commit.as_ref().map(|commit| {
                         commit
