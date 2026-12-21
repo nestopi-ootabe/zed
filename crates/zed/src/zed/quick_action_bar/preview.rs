@@ -8,12 +8,38 @@ use ui::{Tooltip, prelude::*, text_for_keystroke};
 use super::QuickActionBar;
 
 enum PreviewTarget {
-    Markdown(Entity<Editor>),
     Svg(Entity<MultiBuffer>),
     TabularData(Entity<Editor>),
 }
 
 impl QuickActionBar {
+    pub(super) fn has_markdown_modes(&self) -> bool {
+        self.active_item
+            .as_ref()
+            .is_some_and(|item| item.downcast::<MarkdownPreviewView>().is_some())
+    }
+
+    pub(super) fn markdown_buttons(&self, cx: &App) -> Option<AnyElement> {
+        let item = self.active_item.as_ref()?;
+        let view = item.downcast::<MarkdownPreviewView>();
+        let editor = item.act_as::<Editor>(cx)?;
+        if let Some(view) = &view {
+            if !view.read(cx).has_display_modes() {
+                return None;
+            }
+        } else if item.downcast::<Editor>().is_none()
+            || !MarkdownPreviewView::is_markdown_file(&editor, cx)
+        {
+            return None;
+        }
+        Some(MarkdownPreviewView::display_buttons(
+            self.workspace.clone(),
+            editor,
+            view,
+            cx,
+        ))
+    }
+
     pub fn render_preview_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         // Resolve against this toolbar's own pane item rather than the
         // workspace's focused item, so each pane's button reflects and
@@ -21,11 +47,10 @@ impl QuickActionBar {
         let active_item = self.active_item.as_ref()?;
         let editor = active_item.act_as::<Editor>(cx);
 
-        let preview_target = if let Some(editor) = &editor
-            && MarkdownPreviewView::is_markdown_file(editor, cx)
-        {
-            PreviewTarget::Markdown(editor.clone())
-        } else if let Some(buffer) = active_item.act_as::<MultiBuffer>(cx)
+        if let Some(buttons) = self.markdown_buttons(cx) {
+            return Some(buttons);
+        }
+        let preview_target = if let Some(buffer) = active_item.act_as::<MultiBuffer>(cx)
             && SvgPreviewView::is_svg_file(&buffer, cx)
         {
             PreviewTarget::Svg(buffer)
@@ -38,11 +63,6 @@ impl QuickActionBar {
         };
 
         let (button_id, tooltip_text, open_action_for_tooltip) = match &preview_target {
-            PreviewTarget::Markdown(_) => (
-                "toggle-markdown-preview",
-                "Preview Markdown",
-                &markdown_preview::OpenPreview as &dyn gpui::Action,
-            ),
             PreviewTarget::Svg(_) => (
                 "toggle-svg-preview",
                 "Preview SVG",
@@ -88,18 +108,6 @@ impl QuickActionBar {
                         };
                         let open_to_the_side = window.modifiers().alt;
                         match &preview_target {
-                            PreviewTarget::Markdown(editor) => {
-                                let editor = editor.clone();
-                                if open_to_the_side {
-                                    MarkdownPreviewView::open_preview_to_the_side_of_pane(
-                                        workspace, editor, pane, window, cx,
-                                    );
-                                } else {
-                                    MarkdownPreviewView::open_preview_in_pane(
-                                        workspace, editor, pane, window, cx,
-                                    );
-                                }
-                            }
                             PreviewTarget::Svg(buffer) => {
                                 let buffer = buffer.clone();
                                 if open_to_the_side {

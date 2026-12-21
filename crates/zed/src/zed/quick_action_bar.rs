@@ -81,7 +81,7 @@ impl QuickActionBar {
     }
 
     fn get_toolbar_item_location(&self) -> ToolbarItemLocation {
-        if self.show && self.active_editor().is_some() {
+        if self.has_markdown_modes() || (self.show && self.active_editor().is_some()) {
             ToolbarItemLocation::PrimaryRight
         } else {
             ToolbarItemLocation::Hidden
@@ -92,7 +92,9 @@ impl QuickActionBar {
 impl Render for QuickActionBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(editor) = self.active_editor() else {
-            return div().id("empty quick action bar");
+            return div()
+                .id("empty quick action bar")
+                .children(self.markdown_buttons(cx));
         };
 
         let supports_inlay_hints = editor.update(cx, |editor, cx| editor.supports_inlay_hints(cx));
