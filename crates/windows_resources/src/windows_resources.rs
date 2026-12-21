@@ -55,6 +55,7 @@ fn resource_path(path: &std::path::Path) -> String {
 pub fn compile(target: Target) -> Result<(), Box<dyn std::error::Error>> {
     let channel = option_env!("RELEASE_CHANNEL").unwrap_or("dev");
     let (icon_filename, product_name) = match channel {
+        "stable" if option_env!("ZED_MY_LOCAL_INSTALL") == Some("1") => ("app-icon.ico", "Zed My"),
         "stable" => ("app-icon.ico", "Zed"),
         "preview" => ("app-icon-preview.ico", "Zed Preview"),
         "nightly" => ("app-icon-nightly.ico", "Zed Nightly"),

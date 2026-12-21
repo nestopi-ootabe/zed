@@ -210,13 +210,18 @@ impl ReleaseChannel {
         cfg!(windows) && *self == Self::Stable && option_env!("ZED_MY_LOCAL_INSTALL") == Some("1")
     }
 
+    /// The application name without a release channel suffix.
+    pub fn app_name(&self) -> &'static str {
+        if self.is_zed_my() { "Zed My" } else { "Zed" }
+    }
+
     /// Returns the display name for this [`ReleaseChannel`].
     pub fn display_name(&self) -> &'static str {
         match self {
             ReleaseChannel::Dev => "Zed Dev",
             ReleaseChannel::Nightly => "Zed Nightly",
             ReleaseChannel::Preview => "Zed Preview",
-            ReleaseChannel::Stable => "Zed",
+            ReleaseChannel::Stable => self.app_name(),
         }
     }
 

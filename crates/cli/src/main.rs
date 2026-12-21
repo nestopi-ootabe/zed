@@ -1114,7 +1114,7 @@ mod flatpak {
 #[cfg(target_os = "windows")]
 mod windows {
     use anyhow::Context;
-    use release_channel::app_identifier;
+    use release_channel::{RELEASE_CHANNEL, app_identifier};
     use util::ResultExt as _;
     use windows::{
         Win32::{
@@ -1152,7 +1152,8 @@ mod windows {
     impl InstalledApp for App {
         fn zed_version_string(&self) -> String {
             format!(
-                "Zed {}{}{} – {}",
+                "{} {}{}{} – {}",
+                RELEASE_CHANNEL.app_name(),
                 if *release_channel::RELEASE_CHANNEL_NAME == "stable" {
                     "".to_string()
                 } else {
@@ -1232,9 +1233,11 @@ mod windows {
                 let cli = std::env::current_exe()?;
                 let dir = cli.parent().context("no parent path for cli")?;
 
-                // ../Zed.exe is the standard, lib/zed is for MSYS2, ./zed.exe is for the target
-                // directory in development builds.
-                let possible_locations = ["../Zed.exe", "../lib/zed/zed-editor.exe", "./zed.exe"];
+                let possible_locations: &[&str] = if RELEASE_CHANNEL.is_zed_my() {
+                    &["../ZedMy.exe", "./zed.exe"]
+                } else {
+                    &["../Zed.exe", "../lib/zed/zed-editor.exe", "./zed.exe"]
+                };
                 possible_locations
                     .iter()
                     .find_map(|p| dir.join(p).canonicalize().ok().filter(|path| path != &cli))

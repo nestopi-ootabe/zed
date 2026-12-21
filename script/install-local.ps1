@@ -21,9 +21,12 @@ function Confirm-ZedInstall {
     return [System.Windows.Forms.TaskDialog]::ShowDialog($page) -eq $page.Buttons[0]
 }
 
-function Get-InstalledZedProcess([string]$Executable) {
-    [Diagnostics.Process]::GetProcessesByName('Zed') | Where-Object {
-        $_.Path -eq $Executable -and !$_.HasExited
+function Get-InstalledZedProcess([string[]]$Executables) {
+    foreach ($path in $Executables) {
+        $name = [IO.Path]::GetFileNameWithoutExtension($path)
+        [Diagnostics.Process]::GetProcessesByName($name) | Where-Object {
+            $_.Path -eq $path -and !$_.HasExited
+        }
     }
 }
 
@@ -36,7 +39,7 @@ function Close-InstalledZed([Diagnostics.Process[]]$Processes) {
             $process.Refresh()
             if ($process.HasExited) { continue }
             $running = $true
-            # SVN workers use Zed.exe too. Let the GUI shut them down, and never repeat
+            # SVN workers use the same binary. Let the GUI shut them down, and never repeat
             # a close request when a user cancels a save prompt.
             $window = $process.MainWindowHandle
             if ($window -ne [IntPtr]::Zero -and $requested.Add($window)) {
@@ -56,15 +59,15 @@ function Close-InstalledZed([Diagnostics.Process[]]$Processes) {
 function New-ZedLocalPackage([string]$Destination) {
     # Keep the compiler's environment out of the caller and the restarted editor.
     & "$PSHOME\pwsh.exe" -NoProfile -NonInteractive -File "$PSScriptRoot\lib\build-local-windows.ps1" -Destination $Destination
-    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath "$Destination\Zed.exe" -PathType Leaf)) {
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath "$Destination\ZedMy.exe" -PathType Leaf)) {
         throw 'ビルドまたはファイルの準備に失敗したため、インストールを中止しました。'
     }
 }
 
-function New-ZedShortcut([string]$Shortcut, [string]$Executable) {
+function New-ZedShortcut([string]$Shortcut, [string]$Executable, [string]$LegacyExecutable) {
     $shell = New-Object -ComObject WScript.Shell
     $link = $shell.CreateShortcut($Shortcut)
-    if ($link.TargetPath -and $link.TargetPath -ne $Executable) {
+    if ($link.TargetPath -and $link.TargetPath -notin $Executable, $LegacyExecutable) {
         throw "別のアプリのショートカットが存在します。$Shortcut"
     }
     $link.TargetPath = $Executable
@@ -81,8 +84,10 @@ function Install-ZedLocal([string]$Programs, [string]$StartMenu) {
     $ErrorActionPreference = 'Stop'
     $Programs = [IO.Path]::GetFullPath($Programs)
     $installation = Join-Path $Programs 'Zed My'
-    $executable = Join-Path $installation 'Zed.exe'
-    $shortcut = New-ZedShortcut (Join-Path $StartMenu 'Zed My.lnk') $executable
+    $executable = Join-Path $installation 'ZedMy.exe'
+    $legacyExecutable = Join-Path $installation 'Zed.exe'
+    $executables = @($executable, $legacyExecutable)
+    $shortcut = New-ZedShortcut (Join-Path $StartMenu 'Zed My.lnk') $executable $legacyExecutable
     $marker = '.zed-my-install'
     $updating = Test-Path -LiteralPath $installation
     if ($updating) {
@@ -104,7 +109,7 @@ function Install-ZedLocal([string]$Programs, [string]$StartMenu) {
         New-ZedLocalPackage $staging
         [void](New-Item -ItemType File -Path "$staging\$marker")
 
-        $processes = @(Get-InstalledZedProcess $executable)
+        $processes = @(Get-InstalledZedProcess $executables)
         $restart = $processes.Where({ $_.MainWindowHandle -ne [IntPtr]::Zero }).Count -gt 0
         if ($restart) {
             if (!(Confirm-ZedInstall)) {
@@ -114,13 +119,13 @@ function Install-ZedLocal([string]$Programs, [string]$StartMenu) {
             Close-InstalledZed $processes
             # A worker can start after the dialog opens. Only wait for it, never
             # send a close request to a new process the user didn't approve.
-            foreach ($remaining in @(Get-InstalledZedProcess $executable)) {
+            foreach ($remaining in @(Get-InstalledZedProcess $executables)) {
                 if ($remaining.MainWindowHandle -eq [IntPtr]::Zero) {
                     [void]$remaining.WaitForExit(5000)
                 }
             }
         }
-        if (Get-InstalledZedProcess $executable) {
+        if (Get-InstalledZedProcess $executables) {
             throw 'Zed My のプロセスが残っているため、更新を中止しました。'
         }
 

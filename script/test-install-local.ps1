@@ -19,15 +19,17 @@ function Assert-InstallFailure([scriptblock]$Action, [string]$Expected) {
 $root = Join-Path ([IO.Path]::GetTempPath()) ("zed-my-test-" + [guid]::NewGuid().ToString('N'))
 $programs = Join-Path $root 'Programs'
 $menu = Join-Path $root 'Start Menu'
-$executable = "$programs\Zed My\Zed.exe"
+$executable = "$programs\Zed My\ZedMy.exe"
+$legacyExecutable = "$programs\Zed My\Zed.exe"
 $state = @{ Version = 'first'; Running = $false; Confirm = $false; Closes = 0; Restarts = 0; Prompts = 0 }
 
 function New-ZedLocalPackage([string]$Destination) {
     if (!$state.Version) { throw 'Build failed' }
-    [IO.File]::WriteAllText("$Destination\Zed.exe", $state.Version)
+    [IO.File]::WriteAllText("$Destination\ZedMy.exe", $state.Version)
 }
 
-function Get-InstalledZedProcess([string]$Executable) {
+function Get-InstalledZedProcess([string[]]$Executables) {
+    Assert-InstallResult ($executable -in $Executables -and $legacyExecutable -in $Executables) 'Missing executable during process detection'
     if ($state.Running) {
         [pscustomobject]@{ MainWindowHandle = [IntPtr]1 }
     } elseif ($state.Worker) {
@@ -51,6 +53,7 @@ function Close-InstalledZed {
 }
 
 function Start-InstalledZed([string]$Executable) {
+    Assert-InstallResult ($Executable -eq "$programs\Zed My\ZedMy.exe") 'Restarted the legacy executable'
     Assert-InstallResult ([IO.File]::ReadAllText($Executable) -eq $state.Version) 'Restarted the wrong version'
     $state.Restarts++
     $state.Running = $true
@@ -71,6 +74,9 @@ try {
     Assert-InstallResult ($link.IconLocation -eq "$programs\Zed My\app-icon.ico,0") 'Wrong shortcut icon'
     Assert-InstallResult ($state.Prompts -eq 0 -and $state.Restarts -eq 0) 'A fresh install must not prompt or launch'
 
+    Rename-Item -LiteralPath $executable -NewName 'Zed.exe'
+    $link.TargetPath = $legacyExecutable
+    $link.Save()
     $state.Running = $true
     $state.Version = $null
     Assert-InstallFailure { Install-ZedLocal $programs $menu } 'Build failed'
@@ -79,17 +85,20 @@ try {
     $state.Version = 'second'
     Install-ZedLocal $programs $menu
     Assert-InstallResult ($state.Prompts -eq 1 -and $state.Closes -eq 0 -and $state.Restarts -eq 0) 'Cancellation affected the running app'
-    Assert-InstallResult ([IO.File]::ReadAllText($executable) -eq 'first') 'Cancellation changed the installation'
+    Assert-InstallResult ([IO.File]::ReadAllText($legacyExecutable) -eq 'first') 'Cancellation changed the installation'
+    Assert-InstallResult ($shell.CreateShortcut("$menu\Zed My.lnk").TargetPath -eq $legacyExecutable) 'Cancellation changed the shortcut'
 
     $state.Confirm = $true
     $state.CancelSave = $true
     Assert-InstallFailure { Install-ZedLocal $programs $menu } 'プロセスが残っている'
-    Assert-InstallResult ([IO.File]::ReadAllText($executable) -eq 'first' -and $state.Restarts -eq 0) 'Updated while still running'
+    Assert-InstallResult ([IO.File]::ReadAllText($legacyExecutable) -eq 'first' -and $state.Restarts -eq 0) 'Updated while still running'
 
     $state.CancelSave = $false
     $state.Worker = $true
     Install-ZedLocal $programs $menu
     Assert-InstallResult (!$state.Worker) 'Did not wait for a late worker'
+    Assert-InstallResult (!(Test-Path -LiteralPath $legacyExecutable)) 'Legacy executable was left behind'
+    Assert-InstallResult ($shell.CreateShortcut("$menu\Zed My.lnk").TargetPath -eq $executable) 'Shortcut was not migrated'
     Assert-InstallResult ($state.Closes -eq 2 -and $state.Restarts -eq 1) 'Expected a single restart after updating'
 
     $state.Running = $false

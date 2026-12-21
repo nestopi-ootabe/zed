@@ -69,7 +69,7 @@ if ($LASTEXITCODE -ne 0) {
 
 $output = Split-Path -Parent $binaries['zed']
 $files = @{
-    'Zed.exe' = $binaries['zed']
+    'ZedMy.exe' = $binaries['zed']
     'app-icon.ico' = "$workspace\crates\zed\resources\windows\app-icon.ico"
     'bin\zed.exe' = $binaries['cli']
     'bin\zed' = "$workspace\crates\zed\resources\windows\zed.sh"
