@@ -32,6 +32,38 @@ impl Navigation {
 }
 
 impl Browser {
+    pub(super) fn close_committed_diffs(
+        &mut self,
+        paths: BTreeSet<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        self.comparisons.retain(|weak| {
+            let Some(item) = weak.upgrade() else {
+                return false;
+            };
+            let diff = item.read(cx);
+            let committed = matches!(&diff.operation, Operation::Diff {
+                comparison: svn::Comparison::Working(path), ..
+            } if paths.contains(path) || paths.contains(&diff.data.path));
+            if committed {
+                let id = item.entity_id();
+                if let Some(pane) = workspace.read(cx).pane_for_item_id(id) {
+                    window.defer(cx, move |window, cx| {
+                        pane.update(cx, |pane, cx| {
+                            pane.close_item_by_id(id, workspace::SaveIntent::Skip, window, cx)
+                                .detach_and_log_err(cx);
+                        });
+                    });
+                }
+            }
+            !committed
+        });
+    }
+
     pub(super) fn preview_is_current(&self, token: u64, window: &Window, cx: &App) -> bool {
         self.active
             && self.preview.generation == token

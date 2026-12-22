@@ -107,6 +107,16 @@ impl Repository {
             snapshot.incoming = self.snapshot.incoming;
             let mut previous = std::mem::take(&mut self.locks);
             for entry in &mut snapshot.entries {
+                if snapshot.incoming
+                    && let Ok(index) = self
+                        .snapshot
+                        .entries
+                        .binary_search_by(|old| old.path.cmp(&entry.path))
+                    && let Some(old) = self.snapshot.entries.get(index)
+                    && old.revision == entry.revision
+                {
+                    entry.incoming = old.incoming;
+                }
                 if let Some(lock) = previous.remove(&entry.path) {
                     if lock.local_lock == entry.local_lock {
                         entry.invalid_local_lock = lock.invalid_local_lock;
@@ -321,6 +331,7 @@ pub struct Browser {
     pub pending_command: Option<PendingCommand>,
     pub pending_page: Option<Page>,
     pub rename_selection: Vec<Entry>,
+    pub commit_intent: Option<CommitIntent>,
     validation: Task<()>,
     pub deferred: Option<(Operation, Reply)>,
     pub display_name: String,
@@ -351,7 +362,14 @@ pub(super) struct UndoChange {
     pub restore: Vec<u8>,
 }
 
+pub(super) struct CommitIntent {
+    pub message: String,
+    pub paths: BTreeSet<PathBuf>,
+    pub from_checks: bool,
+}
+
 pub(super) struct PendingCommand {
+    pub commit_message: Option<String>,
     pub command: Command,
     pub row: Option<Row>,
     pub checked: BTreeSet<PathBuf>,
@@ -412,6 +430,7 @@ impl Browser {
                     this.pending_lock = None;
                     this.deferred = None;
                     this.rename_selection.clear();
+                    this.commit_intent = None;
                     this.checked.clear();
                     this.lock_selection.clear();
                     this.lock_files = None;
@@ -473,9 +492,13 @@ impl Browser {
                             cx,
                         );
                     } else if repository.read(cx).refresh_succeeded {
-                        if let Err(error) =
-                            this.dispatch(pending.command, pending.row, true, window, cx)
-                        {
+                        if let Err(error) = this.dispatch(
+                            pending.command,
+                            pending.row,
+                            pending.commit_message,
+                            window,
+                            cx,
+                        ) {
                             this.message(true, format!("{error:#}"), cx);
                         }
                     } else {
@@ -646,6 +669,7 @@ impl Browser {
             pending_command: None,
             pending_page: None,
             rename_selection: vec![],
+            commit_intent: None,
             validation: Task::ready(()),
             deferred: None,
             display_name: String::new(),
@@ -1573,6 +1597,12 @@ impl Browser {
         {
             request.credentials = Some(credentials.clone());
         }
+        let committing = matches!(operation, Operation::Commit(_)).then(|| {
+            selection
+                .iter()
+                .map(|entry| entry.path.clone())
+                .collect::<BTreeSet<_>>()
+        });
         request.selection = selection;
         let repository = self.repository.clone();
         let workspace_id = self.workspace.entity_id();
@@ -1636,8 +1666,15 @@ impl Browser {
             if this.upgrade().is_some() {
                 handle
                     .update(cx, |_, window, cx| {
-                        this.update(cx, |this, cx| this.finish(operation, result, window, cx))
-                            .log_err();
+                        this.update(cx, |this, cx| {
+                            if let Some(paths) = committing
+                                && matches!(&result, Ok(Reply::Completed(_)))
+                            {
+                                this.close_committed_diffs(paths, window, cx);
+                            }
+                            this.finish(operation, result, window, cx)
+                        })
+                        .log_err();
                     })
                     .log_err();
             } else if let Err(error) = result {
@@ -1742,6 +1779,7 @@ impl Browser {
                 self.pending_stash = None;
                 self.deferred = None;
                 self.rename_selection.clear();
+                self.commit_intent = None;
                 self.message(true, format!("{error:#}"), cx);
                 if self.monitoring()
                     && matches!(

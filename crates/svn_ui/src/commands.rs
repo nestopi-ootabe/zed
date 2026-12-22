@@ -4,7 +4,7 @@ use crate::{
     *,
 };
 use anyhow::{Context as _, Result, bail, ensure};
-use gpui::{ClipboardItem, Div, InteractiveElement, PromptLevel};
+use gpui::{ClipboardItem, Div, Focusable as _, InteractiveElement, PromptLevel};
 use project::ProjectItem as _;
 use svn::{
     Backend, CommitOptions, Comparison, Credentials, Entry, Job, LockState, Operation, Properties,
@@ -811,6 +811,8 @@ impl Browser {
                 );
             } else if command != Command::Refresh {
                 self.pending_command = Some(browser::PendingCommand {
+                    commit_message: (command == Command::Commit)
+                        .then(|| self.commit.read(cx).text(cx)),
                     command,
                     row,
                     checked: self.checked.clone(),
@@ -826,7 +828,7 @@ impl Browser {
             self.pending_page = None;
             self.preview.cancel();
         }
-        if let Err(error) = self.dispatch(command, row, false, window, cx) {
+        if let Err(error) = self.dispatch(command, row, None, window, cx) {
             self.message(true, format!("{error:#}"), cx);
         }
     }
@@ -835,7 +837,7 @@ impl Browser {
         &mut self,
         command: Command,
         row: Option<Row>,
-        resumed: bool,
+        queued_message: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
@@ -1053,27 +1055,22 @@ impl Browser {
             }
             Commit | Stage | Unstage | UnstageAll | Delete | Discard | Stash | Changelist
             | Rename | Resolve(_) => {
-                if command == Commit
-                    && !resumed
-                    && row.is_none()
-                    && !repo.snapshot.incoming
-                    && !repo.remote_failure
-                    && self.simple_commit(&selection)
-                {
+                if command == Commit {
                     let message = self.commit.read(cx).text(cx);
-                    ensure!(!message.trim().is_empty(), "Enter a commit message");
-                    self.run(
-                        Operation::Commit(CommitOptions {
-                            message,
-                            renames: Vec::new(),
-                            keep_locks: self.settings.keep_locks,
-                            update_after: false,
-                        }),
-                        selection,
-                        window,
-                        cx,
-                    );
-                    return Ok(());
+                    if message.trim().is_empty() {
+                        window.focus(&self.commit.focus_handle(cx), cx);
+                        bail!("Enter a commit message");
+                    }
+                    ensure!(!selection.is_empty(), "Check changes first");
+                    self.commit_intent = Some(browser::CommitIntent {
+                        message: queued_message.unwrap_or(message),
+                        paths: if row.is_some() {
+                            targets.into_iter().collect()
+                        } else {
+                            self.checked.clone()
+                        },
+                        from_checks: row.is_none(),
+                    });
                 }
                 if matches!(command, Commit | Stage | Stash | Discard)
                     && ((row.is_some() && visible_changes.is_none())
@@ -1893,6 +1890,36 @@ impl Browser {
                         !self.commit.read(cx).text(cx).trim().is_empty(),
                         "Enter a commit message"
                     );
+                    for entry in &selection {
+                        ensure!(
+                            entry.conflict.is_none()
+                                && !matches!(
+                                    entry.state,
+                                    State::Conflicted
+                                        | State::Obstructed
+                                        | State::Incomplete
+                                        | State::Ignored
+                                        | State::External
+                                )
+                                && !entry.external
+                                && !entry.switched,
+                            "Resolve or exclude {}",
+                            entry.path.display()
+                        );
+                        ensure!(
+                            !entry.incoming.changed(),
+                            "Update {} before committing.",
+                            entry.path.display()
+                        );
+                        ensure!(
+                            !matches!(
+                                entry.lock_state(),
+                                LockState::Elsewhere | LockState::Stolen | LockState::Broken
+                            ),
+                            "Check the lock on {} before committing.",
+                            entry.path.display()
+                        );
+                    }
                 }
                 let from = selection.iter().any(Entry::is_move_source);
                 let to = selection.iter().any(Entry::is_move_destination);
@@ -2169,14 +2196,26 @@ impl Browser {
         );
     }
 
-    fn simple_commit(&self, selection: &[Entry]) -> bool {
-        if !self.panel_open
-            || self.page != Page::Changes
-            || self.settings.update_after_commit
-            || selection.is_empty()
-            || selection.len() != self.checked.len()
+    fn commit_review_reason(
+        &self,
+        intent: &browser::CommitIntent,
+        selection: &[Entry],
+        pairs: &[RenamePair],
+        cx: &App,
+    ) -> Option<&'static str> {
+        if !pairs.is_empty() {
+            return Some("Review possible moves before committing.");
+        }
+        if self.commit.read(cx).text(cx) != intent.message {
+            return Some("The commit message changed while preparing the commit.");
+        }
+        if (intent.from_checks && intent.paths != self.checked)
+            || selection.len() != intent.paths.len()
+            || selection
+                .iter()
+                .any(|entry| !intent.paths.contains(&entry.path))
         {
-            return false;
+            return Some("The commit targets differ from the original selection.");
         }
         let displayed = self
             .tree
@@ -2184,22 +2223,18 @@ impl Browser {
             .iter()
             .filter_map(|row| row.entry.as_ref().map(|entry| &entry.path))
             .collect::<std::collections::BTreeSet<_>>();
-        selection.iter().all(|entry| {
-            displayed.contains(&entry.path)
-                && self.checked.contains(&entry.path)
-                && entry.versioned
-                && !entry.directory
-                && !entry.external
-                && !entry.switched
-                && !entry.copied
-                && entry.state == State::Modified
-                && !entry.properties.changed()
-                && entry.conflict.is_none()
-                && !entry.incoming.changed()
-                && entry.partner().is_none()
-                && entry.local_lock.is_none()
-                && entry.remote_lock.is_none()
-        })
+        if !self.panel_open
+            || self.page != Page::Changes
+            || selection
+                .iter()
+                .any(|entry| !displayed.contains(&entry.path))
+        {
+            return Some("Some commit targets are hidden in Changes.");
+        }
+        if self.repository.read(cx).remote_failure {
+            return Some("The last server check failed.");
+        }
+        None
     }
 
     pub fn review_renames(
@@ -2210,7 +2245,32 @@ impl Browser {
     ) {
         let commit = self.pending_action.take() == Some(Command::Commit);
         let mut selection = std::mem::take(&mut self.rename_selection);
+        let mut detail = selected_detail(&self.root.path, &selection);
         let mut form = if commit {
+            let Some(intent) = self.commit_intent.take() else {
+                self.message(
+                    true,
+                    "Commit selection expired. Retry the commit.".into(),
+                    cx,
+                );
+                return;
+            };
+            if let Some(reason) = self.commit_review_reason(&intent, &selection, &pairs, cx) {
+                detail = format!("{reason}\n\n{detail}");
+            } else {
+                self.run(
+                    Operation::Commit(CommitOptions {
+                        message: intent.message,
+                        renames: Vec::new(),
+                        keep_locks: self.settings.keep_locks,
+                        update_after: self.settings.update_after_commit,
+                    }),
+                    selection,
+                    window,
+                    cx,
+                );
+                return;
+            }
             Form::new("Commit Selected Changes", "Commit")
                 .field("Message", self.commit.read(cx).text(cx))
                 .check("Keep locks", self.settings.keep_locks)
@@ -2221,15 +2281,6 @@ impl Browser {
         } else {
             Form::new("Schedule Selected Changes", "Schedule")
         };
-        let mut detail = selected_detail(&self.root.path, &selection);
-        if commit {
-            let repo = self.repository.read(cx);
-            if repo.remote_failure {
-                detail.push_str("\n\nLast server check failed.");
-            } else if repo.snapshot.incoming {
-                detail.push_str("\n\nIncoming changes available.");
-            }
-        }
         let mut additional = std::collections::BTreeMap::new();
         if !commit && !pairs.is_empty() {
             let selected = selection

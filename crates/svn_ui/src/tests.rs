@@ -2771,7 +2771,7 @@ async fn exercise_panel(cx: &mut TestAppContext) -> Result<()> {
     });
     cx.simulate_keystrokes("ctrl-1");
     cx.run_until_parked();
-    for (filter, incoming) in [("nothing-matches", false), ("", true)] {
+    for (filter, remote_failure) in [("nothing-matches", false), ("", true)] {
         browser.update_in(cx, |browser, window, cx| {
             browser
                 .commit
@@ -2781,7 +2781,7 @@ async fn exercise_panel(cx: &mut TestAppContext) -> Result<()> {
                 .update(cx, |editor, cx| editor.set_text(filter, window, cx));
             browser
                 .repository
-                .update(cx, |repo, _| repo.snapshot.incoming = incoming);
+                .update(cx, |repo, _| repo.remote_failure = remote_failure);
             browser.rebuild(cx);
             assert_eq!(browser.checked.len(), 1);
             browser.command(commands::Command::Commit, None, window, cx);
@@ -2791,10 +2791,13 @@ async fn exercise_panel(cx: &mut TestAppContext) -> Result<()> {
             .read_with(cx, |workspace, cx| {
                 workspace.active_modal::<dialog::Dialog>(cx)
             })
-            .context("Hidden or incoming changes require review")?;
+            .context("Hidden changes or failed server check require review")?;
         form.read_with(cx, |form, _| {
             assert!(form.details().contains("changed.txt"));
-            assert_eq!(form.details().contains("Incoming changes"), incoming);
+            assert_eq!(
+                form.details().contains("server check failed"),
+                remote_failure
+            );
         });
         cx.dispatch_action(menu::Cancel);
         cx.run_until_parked();
@@ -2802,7 +2805,7 @@ async fn exercise_panel(cx: &mut TestAppContext) -> Result<()> {
     browser.update_in(cx, |browser, window, cx| {
         browser
             .repository
-            .update(cx, |repo, _| repo.snapshot.incoming = false);
+            .update(cx, |repo, _| repo.remote_failure = false);
         browser
             .commit
             .update(cx, |editor, cx| editor.set_text("First draft", window, cx));
@@ -2826,6 +2829,46 @@ async fn exercise_panel(cx: &mut TestAppContext) -> Result<()> {
     cx.dispatch_action(menu::Cancel);
     cx.run_until_parked();
     browser.update_in(cx, |browser, window, cx| {
+        browser.select_path(&path, cx);
+        browser.command(
+            commands::Command::Diff,
+            browser.selected.clone(),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let committed_diff = workspace
+        .read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<crate::diff::DiffView>(cx)
+        })
+        .context("Missing working diff")?
+        .entity_id();
+    browser.update_in(cx, |browser, window, cx| {
+        browser.repository.update(cx, |repo, _| {
+            repo.snapshot.incoming = true;
+            for entry in &mut repo.snapshot.entries {
+                if entry.path == path {
+                    entry.incoming = svn::State::Modified;
+                }
+            }
+        });
+        browser.command(commands::Command::Commit, None, window, cx);
+        assert!(
+            !cx.global::<Registry>()
+                .test_requests
+                .iter()
+                .any(|request| matches!(request.operation, Operation::Commit(_)))
+        );
+        browser.repository.update(cx, |repo, _| {
+            for entry in &mut repo.snapshot.entries {
+                if entry.path == path {
+                    entry.incoming = svn::State::None;
+                }
+            }
+        });
+        browser.settings.keep_locks = true;
+        browser.settings.update_after_commit = true;
         window.focus(&browser.commit.focus_handle(cx), cx);
         browser
             .commit
@@ -2838,8 +2881,9 @@ async fn exercise_panel(cx: &mut TestAppContext) -> Result<()> {
         assert!(workspace.active_modal::<dialog::Dialog>(cx).is_none());
         assert!(cx.global::<Registry>().test_requests.iter().any(|request| {
             matches!(&request.operation, Operation::Commit(options)
-                if options.message == "From editor" && options.renames.is_empty() && !options.update_after)
+                if options.message == "From editor" && options.renames.is_empty() && options.update_after && options.keep_locks)
         }));
+        assert!(workspace.pane_for_item_id(committed_diff).is_none());
     });
     browser.update_in(cx, |browser, window, cx| {
         assert!(browser.checked.is_empty());
