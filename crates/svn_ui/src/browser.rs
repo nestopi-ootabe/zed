@@ -779,6 +779,25 @@ impl Browser {
             .find(|change| path.is_none_or(|path| change.path == path))
     }
 
+    pub(super) fn undo_change(
+        &mut self,
+        change: &std::sync::Weak<UndoChange>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(change) = change.upgrade().filter(|change| {
+            self.active
+                && self
+                    .undo_for(Some(&change.path))
+                    .is_some_and(|latest| Arc::ptr_eq(change, latest))
+        }) else {
+            self.message(true, "This undo is no longer available.".into(), cx);
+            return;
+        };
+        let row = Row::path(change.path.clone(), None, false, 0, false);
+        self.command(Command::Undo, Some(row), window, cx);
+    }
+
     fn show_undo(&self, change: &Arc<UndoChange>, cx: &mut Context<Self>) {
         let name = change
             .path
@@ -797,23 +816,7 @@ impl Browser {
                         "Undo",
                         move |window, cx| {
                             browser
-                                .update(cx, |browser, cx| {
-                                    let Some(change) = change.upgrade().filter(|change| {
-                                        browser.active
-                                            && browser
-                                                .undo_for(Some(&change.path))
-                                                .is_some_and(|latest| Arc::ptr_eq(change, latest))
-                                    }) else {
-                                        browser.message(
-                                            true,
-                                            "This undo is no longer available.".into(),
-                                            cx,
-                                        );
-                                        return;
-                                    };
-                                    let row = Row::path(change.path.clone(), None, false, 0, false);
-                                    browser.command(Command::Undo, Some(row), window, cx);
-                                })
+                                .update(cx, |browser, cx| browser.undo_change(&change, window, cx))
                                 .log_err();
                         },
                     );

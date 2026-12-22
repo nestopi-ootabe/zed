@@ -23,6 +23,20 @@ struct ResolvedDiffHunks {
 }
 
 pub trait DiffHunkRenderer {
+    fn has_gutter_control(&self, _cx: &App) -> bool {
+        false
+    }
+
+    fn render_gutter_control(
+        &self,
+        _row: u32,
+        _hunk_range: Range<Anchor>,
+        _editor: &Entity<Editor>,
+        _cx: &mut App,
+    ) -> Option<AnyElement> {
+        None
+    }
+
     /// Returns the buttons for a hunk, or `None` to show no controls. The editor
     /// draws the container around them, since it decides where they go.
     fn render_hunk_controls(

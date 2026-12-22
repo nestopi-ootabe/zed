@@ -176,25 +176,46 @@ enum Preview {
 
 struct Prepared {
     preview: Preview,
-    info: String,
+    summary: DiffSummary,
     properties: PropertyDiff,
 }
 
-fn description(bytes: &[u8], file: &svn::TextFile) -> String {
-    let ending = if file.text.contains("\r\n") {
-        "CRLF"
-    } else if file.text.contains('\n') {
-        "LF"
-    } else if file.text.contains('\r') {
-        "CR"
-    } else {
-        "No line breaks"
-    };
+#[derive(Default)]
+struct DiffSummary {
+    added: usize,
+    removed: usize,
+    encoding_change: Option<SharedString>,
+}
+
+fn changed_lines(start: Point, end: Point) -> usize {
+    if start == end {
+        return 0;
+    }
+    (end.row - start.row) as usize + usize::from(end.column != 0)
+}
+
+fn encoding(file: &svn::TextFile) -> String {
     format!(
-        "{}{} · {ending} · {} B",
+        "{}{}",
         file.encoding.name(),
         if file.bom.is_empty() { "" } else { " BOM" },
-        bytes.len()
+    )
+}
+
+fn size_change(diff: &svn::Diff) -> String {
+    let size = |file: Option<&[u8]>| {
+        file.map(|bytes| {
+            format!(
+                "{} B",
+                ui::utils::format_number_with_commas(bytes.len() as u128)
+            )
+        })
+        .unwrap_or_else(|| "—".into())
+    };
+    format!(
+        "{} → {}",
+        size(diff.before.as_deref()),
+        size(diff.after.as_deref())
     )
 }
 
@@ -366,45 +387,14 @@ impl PropertyDiff {
     }
 }
 
-fn fallback(diff: &svn::Diff, properties: PropertyDiff, reason: &str) -> Prepared {
-    let size = |file: Option<&[u8]>| {
-        file.map(|bytes| format!("{} B", bytes.len()))
-            .unwrap_or_else(|| "Absent".into())
-    };
-    let left = diff.before.as_deref();
-    let right = diff.after.as_deref();
-    let info = if left.is_none() && right.is_none() {
-        "Folder properties".into()
-    } else {
-        let state = if left == right {
-            "Unchanged"
-        } else {
-            "Changed"
-        };
-        format!("{reason} · {} → {} · {state}", size(left), size(right))
-    };
-    Prepared {
-        preview: Preview::File,
-        info,
-        properties,
-    }
-}
-
 fn prepare(diff: &svn::Diff, options: ViewOptions) -> Prepared {
     let properties = PropertyDiff::new(diff);
+    let mut summary = DiffSummary::default();
     let left = diff.before.as_deref();
     let right = diff.after.as_deref();
     let single = right.is_some()
-        && (left == right
-            || (left.is_none()
-                && matches!(diff.after_label.as_str(), "Working copy" | "Unsaved editor")));
+        && (left == right || (left.is_none() && diff.before_label == "Replaced file"));
     let left = if single { None } else { left };
-    let dimensions = |image: &Option<image::RgbaImage>| {
-        image
-            .as_ref()
-            .map(|image| format!("{} × {}", image.width(), image.height()))
-            .unwrap_or_else(|| "Absent".into())
-    };
     if (left.is_some() || right.is_some())
         && matches!(
             extension(&diff.path).as_str(),
@@ -428,18 +418,13 @@ fn prepare(diff: &svn::Diff, options: ViewOptions) -> Prepared {
         {
             Ok(images) => images,
             Err(error) => {
-                let reason = match error.downcast_ref::<image::ImageError>() {
-                    Some(image::ImageError::Limits(_)) => "Image exceeds preview limits",
-                    _ => "Cannot decode image",
-                };
                 log::debug!("SVN image preview: {error:#}");
-                return fallback(diff, properties, reason);
+                return Prepared {
+                    preview: Preview::File,
+                    summary,
+                    properties,
+                };
             }
-        };
-        let info = if single {
-            dimensions(&new)
-        } else {
-            format!("{} → {}", dimensions(&old), dimensions(&new))
         };
         let difference = if let (Some(before), Some(after)) = (&old, &new)
             && before.dimensions() == after.dimensions()
@@ -466,7 +451,7 @@ fn prepare(diff: &svn::Diff, options: ViewOptions) -> Prepared {
                 new: new.map(rendered),
                 difference,
             }),
-            info,
+            summary,
             properties,
         };
     }
@@ -476,18 +461,14 @@ fn prepare(diff: &svn::Diff, options: ViewOptions) -> Prepared {
         if let (Document::Text(before), Document::Text(after)) =
             (svn::decode(left_bytes), svn::decode(right_bytes))
         {
-            let info = if single {
-                description(right_bytes, &after)
-            } else {
-                format!(
-                    "{} → {}",
-                    description(left_bytes, &before),
-                    description(right_bytes, &after),
-                )
-            };
+            let both_present = left.is_some() && right.is_some();
+            if both_present && (before.encoding != after.encoding || before.bom != after.bom) {
+                summary.encoding_change =
+                    Some(format!("{} → {}", encoding(&before), encoding(&after)).into());
+            }
             let display = |file: svn::TextFile| {
                 let normalized = svn::normalize_endings(&file.text);
-                if !single && options.ignore_edges {
+                if both_present && options.ignore_edges {
                     normalized
                         .split('\n')
                         .map(str::trim)
@@ -502,12 +483,25 @@ fn prepare(diff: &svn::Diff, options: ViewOptions) -> Prepared {
                     before: (!single).then(|| display(before)),
                     after: display(after),
                 }),
-                info,
+                summary,
                 properties,
             };
         }
     }
-    fallback(diff, properties, "Binary file · No text preview")
+    if left.is_none() && right.is_none() {
+        for (line, _) in &properties.rows {
+            match line {
+                PropertyLine::Added => summary.added += 1,
+                PropertyLine::Removed => summary.removed += 1,
+                _ => {}
+            }
+        }
+    }
+    Prepared {
+        preview: Preview::File,
+        summary,
+        properties,
+    }
 }
 
 pub(super) fn include_unsaved(
@@ -671,19 +665,20 @@ fn load(
                             diff.hunks_in_row_range(0..u32::MAX, &snapshot)
                                 .map(|hunk| {
                                     let working = hunk.buffer_range.to_offset(&snapshot);
+                                    let base = hunk.diff_base_byte_range;
+                                    prepared.summary.added +=
+                                        changed_lines(hunk.range.start, hunk.range.end);
+                                    prepared.summary.removed += changed_lines(
+                                        diff.base_text().offset_to_point(base.start),
+                                        diff.base_text().offset_to_point(base.end),
+                                    );
                                     Change {
-                                        line: snapshot.offset_to_point(working.start).row,
-                                        hunk: svn::TextHunk {
-                                            base: hunk.diff_base_byte_range,
-                                            working,
-                                        },
+                                        line: hunk.range.start.row,
+                                        hunk: svn::TextHunk { base, working },
                                     }
                                 })
                                 .collect()
                         });
-                        prepared
-                            .info
-                            .push_str(&format!(" · {} changes", changes.len()));
                         Some(delta)
                     } else {
                         None
@@ -696,7 +691,7 @@ fn load(
                                 snapshot.offset_to_point(range.start)
                                     ..snapshot.offset_to_point(range.end)
                             });
-                            let mut buffer = MultiBuffer::new(Capability::ReadOnly);
+                            let mut buffer = MultiBuffer::without_headers(Capability::ReadOnly);
                             buffer.set_excerpts_for_buffer(after.clone(), ranges, 3, cx);
                             excerpt_source = Some(after);
                             buffer
@@ -753,7 +748,7 @@ fn load(
                             item.single = single;
                             item.pictures = pictures;
                             item.changes = changes;
-                            item.info = prepared.info;
+                            item.summary = prepared.summary;
                             item.properties = prepared.properties;
                             let index = item.index.min(item.changes.len().saturating_sub(1));
                             item.install_controls(cx);
@@ -791,7 +786,7 @@ fn load(
                     pictures,
                     changes,
                     index: 0,
-                    info: prepared.info,
+                    summary: prepared.summary,
                     properties: prepared.properties,
                     options,
                     excerpt_source,
@@ -929,7 +924,7 @@ pub(crate) struct DiffView {
     pictures: Option<Pictures>,
     changes: Vec<Change>,
     index: usize,
-    info: String,
+    summary: DiffSummary,
     properties: PropertyDiff,
     options: ViewOptions,
     excerpt_source: Option<Entity<Buffer>>,
@@ -941,7 +936,10 @@ pub(crate) struct DiffView {
 #[derive(Clone)]
 struct SwipeDrag(gpui::EntityId);
 
-struct HunkControls(WeakEntity<DiffView>);
+struct HunkControls {
+    item: WeakEntity<DiffView>,
+    can_revert: bool,
+}
 
 #[derive(Clone, Copy)]
 enum HunkAction {
@@ -950,7 +948,84 @@ enum HunkAction {
     Revert,
 }
 
+impl HunkControls {
+    fn button(
+        &self,
+        action: HunkAction,
+        index: usize,
+        row: u32,
+        current: gpui::EntityId,
+        pending: bool,
+    ) -> impl IntoElement + use<> {
+        let (id, icon, label) = match action {
+            HunkAction::ExpandAbove => (
+                "svn-expand-above",
+                IconName::ExpandUp,
+                "Show all unchanged lines above",
+            ),
+            HunkAction::ExpandBelow => (
+                "svn-expand-below",
+                IconName::ExpandDown,
+                "Show all unchanged lines below",
+            ),
+            HunkAction::Revert => (
+                "svn-revert-hunk",
+                IconName::Undo,
+                "Revert this change to BASE…",
+            ),
+        };
+        let item = self.item.clone();
+        div().debug_selector(move || format!("{id}-{index}")).child(
+            IconButton::new((id, row as u64), icon)
+                .icon_size(IconSize::Small)
+                .shape(ui::IconButtonShape::Square)
+                .aria_label(label)
+                .tooltip(ui::Tooltip::text(label))
+                .disabled(pending)
+                .on_click(move |_, window, cx| {
+                    item.update(cx, |item, cx| {
+                        if item.view.as_ref().map(Entity::entity_id) == Some(current)
+                            && item.pending.is_none()
+                        {
+                            item.hunk_action(index, action, window, cx);
+                        }
+                    })
+                    .log_err();
+                }),
+        )
+    }
+}
+
 impl editor::DiffHunkRenderer for HunkControls {
+    fn has_gutter_control(&self, _: &App) -> bool {
+        self.can_revert
+    }
+
+    fn render_gutter_control(
+        &self,
+        row: u32,
+        hunk: Range<editor::Anchor>,
+        editor: &Entity<editor::Editor>,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        if !self.can_revert {
+            return None;
+        }
+        let item = self.item.upgrade()?;
+        let comparison = item.read(cx);
+        let index = comparison.hunk_index(editor, hunk, cx)?;
+        Some(
+            self.button(
+                HunkAction::Revert,
+                index,
+                row,
+                comparison.view.as_ref()?.entity_id(),
+                comparison.pending.is_some(),
+            )
+            .into_any_element(),
+        )
+    }
+
     fn render_hunk_controls(
         &self,
         row: u32,
@@ -961,62 +1036,28 @@ impl editor::DiffHunkRenderer for HunkControls {
         _: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        let item = self.0.upgrade()?;
+        let item = self.item.upgrade()?;
         let comparison = item.read(cx);
-        let view = comparison.view.as_ref()?;
-        let current = view.entity_id();
+        comparison.excerpt_source.as_ref()?;
         let index = comparison.hunk_index(editor, hunk, cx)?;
-        let mut controls = h_flex().gap_0p5();
-        let button = |action: HunkAction, id: &'static str, icon, label: &'static str| {
-            let item = self.0.clone();
-            div().debug_selector(move || format!("{id}-{index}")).child(
-                IconButton::new((id, row as u64), icon)
-                    .icon_size(IconSize::Small)
-                    .aria_label(label)
-                    .tooltip(ui::Tooltip::text(label))
-                    .disabled(comparison.pending.is_some())
-                    .on_click(move |_, window, cx| {
-                        item.update(cx, |item, cx| {
-                            if item.view.as_ref().map(Entity::entity_id) == Some(current)
-                                && item.pending.is_none()
-                            {
-                                item.hunk_action(index, action, window, cx);
-                            }
-                        })
-                        .log_err();
-                    }),
-            )
-        };
         let (above, below) = comparison.hidden_context(index, cx);
-        let revert = comparison.data.editable && !comparison.options.ignore_edges;
-        if !above && !below && !revert {
+        if !above && !below {
             return None;
         }
-        if above {
-            controls = controls.child(button(
-                HunkAction::ExpandAbove,
-                "svn-expand-above",
-                IconName::ExpandUp,
-                "Show all unchanged lines above",
-            ));
-        }
-        if below {
-            controls = controls.child(button(
-                HunkAction::ExpandBelow,
-                "svn-expand-below",
-                IconName::ExpandDown,
-                "Show all unchanged lines below",
-            ));
-        }
-        if revert {
-            controls = controls.child(button(
-                HunkAction::Revert,
-                "svn-revert-hunk",
-                IconName::Undo,
-                "Revert this change to BASE…",
-            ));
-        }
-        Some(controls.into_any_element())
+        let current = comparison.view.as_ref()?.entity_id();
+        let button =
+            |action| self.button(action, index, row, current, comparison.pending.is_some());
+        Some(
+            h_flex()
+                .gap_0p5()
+                .when(above, |controls| {
+                    controls.child(button(HunkAction::ExpandAbove))
+                })
+                .when(below, |controls| {
+                    controls.child(button(HunkAction::ExpandBelow))
+                })
+                .into_any_element(),
+        )
     }
 
     fn render_hunk_as_staged(&self, _: &buffer_diff::DiffHunkStatus, _: &App) -> bool {
@@ -1047,20 +1088,7 @@ impl Item for DiffView {
         Some(Icon::new(IconName::Diff).color(Color::Muted))
     }
     fn tab_content_text(&self, _: usize, _: &App) -> SharedString {
-        let path = self
-            .data
-            .path
-            .file_name()
-            .unwrap_or(self.data.path.as_os_str())
-            .to_string_lossy();
-        format!(
-            "SVN · {path} · {} ↔ {}",
-            self.data.before_label, self.data.after_label
-        )
-        .into()
-    }
-    fn tab_tooltip_text(&self, _: &App) -> Option<SharedString> {
-        Some(self.data.path.display().to_string().into())
+        "Changes".into()
     }
     fn to_item_events(_: &(), _: &mut dyn FnMut(ItemEvent)) {}
     fn as_searchable(&self, _: &Entity<Self>, _: &App) -> Option<Box<dyn SearchableItemHandle>> {
@@ -1186,9 +1214,14 @@ impl DiffView {
 
     fn install_controls(&self, cx: &mut Context<Self>) {
         if let Some(view) = &self.view {
-            let item = cx.weak_entity();
+            let controls = HunkControls {
+                item: cx.weak_entity(),
+                can_revert: self.data.editable
+                    && !self.options.ignore_edges
+                    && !self.changes.is_empty(),
+            };
             view.update(cx, |view, cx| {
-                view.set_diff_hunk_renderer(Some(Arc::new(HunkControls(item))), cx);
+                view.set_diff_hunk_renderer(Some(Arc::new(controls)), cx);
             });
         }
     }
@@ -1349,6 +1382,7 @@ impl DiffView {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn revert(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.revert_at(self.index, window, cx);
     }
@@ -1636,17 +1670,121 @@ impl DiffView {
     }
 }
 
-impl Render for DiffView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let count = self.changes.len();
-        let sides = format!("{} → {}", self.data.before_label, self.data.after_label);
-        let undo = self.data.editable
-            && self.browser.upgrade().is_some_and(|browser| {
+impl DiffView {
+    fn options_menu(&self, folder: bool, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let undo = self
+            .browser
+            .upgrade()
+            .filter(|_| self.data.editable)
+            .and_then(|browser| {
                 browser
                     .read(cx)
                     .undo_for(Some(&self.data.path))
-                    .is_some_and(|change| Some(&change.expected) == self.data.after.as_ref())
+                    .filter(|change| Some(&change.expected) == self.data.after.as_ref())
+                    .map(Arc::downgrade)
             });
+        let show_options = self.view.is_some() && !self.single;
+        let properties = !folder && self.properties.count > 0;
+        if !show_options && undo.is_none() && !properties {
+            return None;
+        }
+        let item = cx.weak_entity();
+        let options = self.options;
+        Some(
+            div().debug_selector(|| "svn-diff-menu".into()).child(
+                ui::PopoverMenu::new("svn-diff-menu")
+                    .trigger_with_tooltip(
+                        IconButton::new("more", IconName::Ellipsis)
+                            .disabled(self.pending.is_some())
+                            .aria_label("Diff options"),
+                        ui::Tooltip::text("Diff options"),
+                    )
+                    .anchor(gpui::Anchor::TopRight)
+                    .menu(move |window, cx| {
+                        let item = item.upgrade()?;
+                        Some(ui::ContextMenu::build(window, cx, |mut menu, _, _| {
+                            if show_options {
+                                for (label, selected, context) in [
+                                    ("Changes Only", options.context_only, true),
+                                    ("Ignore Edge Whitespace", options.ignore_edges, false),
+                                ] {
+                                    let item = item.clone();
+                                    menu = menu.toggleable_entry(
+                                        label,
+                                        selected,
+                                        ui::IconPosition::End,
+                                        None,
+                                        move |window, cx| {
+                                            item.update(cx, |item, cx| {
+                                                item.toggle_display(context, window, cx)
+                                            });
+                                        },
+                                    );
+                                }
+                                if undo.is_some() || properties {
+                                    menu = menu.separator();
+                                }
+                            }
+                            if let Some(change) = undo.clone() {
+                                let item = item.clone();
+                                menu =
+                                    menu.entry("Undo Hunk Revert…", None, move |window, cx| {
+                                        item.update(cx, |item, cx| {
+                                            if item.pending.is_none() {
+                                                item.browser
+                                                    .update(cx, |browser, cx| {
+                                                        browser.undo_change(&change, window, cx);
+                                                    })
+                                                    .log_err();
+                                            }
+                                        });
+                                    });
+                            }
+                            if properties {
+                                menu = menu.entry("Properties…", None, move |window, cx| {
+                                    item.update(cx, |item, cx| {
+                                        item.browser
+                                            .update(cx, |browser, cx| {
+                                                browser.ask(
+                                                    Form::new("Property Changes", "Close")
+                                                        .detail(item.properties.detail()),
+                                                    window,
+                                                    cx,
+                                                    |_, _, _, _| Ok(()),
+                                                )
+                                            })
+                                            .log_err();
+                                    });
+                                });
+                            }
+                            menu
+                        }))
+                    }),
+            ),
+        )
+    }
+}
+
+impl Render for DiffView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.changes.len();
+        let name = self
+            .data
+            .path
+            .file_name()
+            .unwrap_or(self.data.path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let mut tooltip = format!(
+            "{}\n{} → {}",
+            self.data.path.display(),
+            self.data.before_label,
+            self.data.after_label
+        );
+        if !self.data.note.is_empty() {
+            tooltip.push('\n');
+            tooltip.push_str(&self.data.note);
+        }
         let folder = self.data.before.is_none() && self.data.after.is_none();
         let content = if folder {
             self.property_view(cx)
@@ -1655,17 +1793,19 @@ impl Render for DiffView {
         } else if let Some(pictures) = &self.pictures {
             self.images(pictures, window, cx)
         } else {
-            let (heading, detail) = self.info.split_once(" · ").unwrap_or((&self.info, ""));
             v_flex()
-                .id("svn-properties-view")
                 .size_full()
-                .overflow_y_scroll()
-                .p_4()
-                .gap_3()
-                .child(Label::new(heading.to_owned()))
-                .child(Label::new(self.data.path.display().to_string()))
-                .child(Label::new(detail.to_owned()).color(Color::Muted))
-                .child(self.properties.detail())
+                .items_center()
+                .justify_center()
+                .bg(cx.theme().colors().editor_background)
+                .child(
+                    v_flex()
+                        .debug_selector(|| "svn-binary-summary".into())
+                        .items_center()
+                        .gap_1()
+                        .child(Label::new("Binary file"))
+                        .child(Label::new(size_change(&self.data)).color(Color::Muted)),
+                )
                 .into_any_element()
         };
         v_flex()
@@ -1673,30 +1813,133 @@ impl Render for DiffView {
             .key_context("SvnDiff")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &crate::Refresh, window, cx| this.refresh(window, cx)))
-            .on_action(cx.listener(|this, _: &crate::Update, window, cx| this.command(crate::commands::Command::Update, window, cx)))
+            .on_action(cx.listener(|this, _: &crate::Update, window, cx| {
+                this.command(crate::commands::Command::Update, window, cx)
+            }))
             .child(
                 h_flex()
                     .px_2()
                     .py_1()
                     .gap_1()
-                    .flex_wrap()
+                    .w_full()
                     .border_b_1()
                     .border_color(cx.theme().colors().border_variant)
                     .child(
                         h_flex()
                             .id("svn-diff-details")
                             .flex_1()
-                            .min_w(px(104.))
+                            .min_w_0()
                             .gap_2()
                             .overflow_hidden()
-                            .tooltip(ui::Tooltip::text(format!("{sides}\n{}", self.info)))
-                            .child(div().max_w_48().truncate().child(
-                                Label::new(sides).size(LabelSize::Small)
-                            ))
-                            .child(div().min_w_0().flex_1().truncate().child(
-                                Label::new(self.info.clone()).size(LabelSize::Small).color(Color::Muted)
-                            )),
+                            .tooltip(ui::Tooltip::text(tooltip))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(Label::new(name).size(LabelSize::Small)),
+                            )
+                            .when(
+                                self.summary.added > 0 || self.summary.removed > 0,
+                                |details| {
+                                    details.child(ui::DiffStat::new(
+                                        "svn-diff-stat",
+                                        self.summary.added,
+                                        self.summary.removed,
+                                    ))
+                                },
+                            )
+                            .when_some(
+                                self.summary.encoding_change.clone(),
+                                |details, encoding| {
+                                    details.child(
+                                        Label::new(encoding)
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted),
+                                    )
+                                },
+                            ),
                     )
+                    .when(count > 0, |bar| {
+                        bar.child(
+                            IconButton::new("previous", IconName::ChevronUp)
+                                .aria_label("Previous change")
+                                .tooltip(ui::Tooltip::text("Previous change"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.navigate_change(
+                                        (this.index + count - 1) % count,
+                                        window,
+                                        cx,
+                                    )
+                                })),
+                        )
+                        .child(
+                            Label::new(format!("{} / {count}", self.index + 1))
+                                .size(LabelSize::Small),
+                        )
+                        .child(
+                            IconButton::new("next", IconName::ChevronDown)
+                                .aria_label("Next change")
+                                .tooltip(ui::Tooltip::text("Next change"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.navigate_change((this.index + 1) % count, window, cx)
+                                })),
+                        )
+                    })
+                    .when_some(self.view.as_ref().filter(|_| !self.single), |bar, view| {
+                        let editor = view.read(cx);
+                        let (icon, label) = match editor.diff_view_style() {
+                            settings::DiffViewStyle::Unified => {
+                                (IconName::DiffSplit, "Switch to split diff")
+                            }
+                            settings::DiffViewStyle::Split if editor.is_split() => {
+                                (IconName::DiffUnified, "Switch to unified diff")
+                            }
+                            settings::DiffViewStyle::Split => (
+                                IconName::DiffSplitAuto,
+                                "Split when wider. Click for unified diff.",
+                            ),
+                        };
+                        bar.child(
+                            IconButton::new("toggle-split", icon)
+                                .disabled(self.pending.is_some())
+                                .aria_label(label)
+                                .tooltip(ui::Tooltip::text(label))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if let Some(view) = &this.view {
+                                        let split = view.update(cx, |editor, cx| {
+                                            editor.toggle_split(
+                                                &editor::ToggleSplitDiff,
+                                                window,
+                                                cx,
+                                            );
+                                            editor.diff_view_style()
+                                                == settings::DiffViewStyle::Split
+                                        });
+                                        this.options.split = Some(split);
+                                        this.browser
+                                            .update(cx, |browser, cx| {
+                                                browser.comparison.split = Some(split);
+                                                browser.persist_draft(cx);
+                                            })
+                                            .log_err();
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    })
+                    .when(!folder, |bar| {
+                        bar.child(
+                            IconButton::new("jump-to-source", IconName::ArrowUpRight)
+                                .aria_label("Jump to source")
+                                .tooltip(ui::Tooltip::text("Jump to source"))
+                                .disabled(
+                                    self.pending.is_some() || self.browser.upgrade().is_none(),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.jump_to_source(window, cx)
+                                })),
+                        )
+                    })
                     .child(
                         IconButton::new("refresh-diff", IconName::RotateCw)
                             .aria_label("Refresh comparison")
@@ -1704,127 +1947,11 @@ impl Render for DiffView {
                             .tooltip(ui::Tooltip::text("Refresh comparison"))
                             .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
                     )
-                    .when_some(self.view.as_ref().filter(|_| !self.single), |bar, view| {
-                        let editor = view.read(cx);
-                        let (icon, label) = match editor.diff_view_style() {
-                            settings::DiffViewStyle::Unified => (IconName::DiffSplit, "Switch to split diff"),
-                            settings::DiffViewStyle::Split if editor.is_split() => (IconName::DiffUnified, "Switch to unified diff"),
-                            settings::DiffViewStyle::Split => (IconName::DiffSplitAuto, "Split when wider. Click for unified diff."),
-                        };
-                        bar.child(Button::new("diff-context", "Changes Only")
-                            .label_size(LabelSize::Small)
-                            .selected_style(ButtonStyle::Tinted(ui::TintColor::Accent))
-                            .disabled(self.pending.is_some())
-                            .toggle_state(self.options.context_only)
-                            .on_click(cx.listener(|this, _, window, cx| this.toggle_display(true, window, cx))))
-                        .child(Button::new("diff-space", "Ignore Edge Whitespace")
-                            .label_size(LabelSize::Small)
-                            .selected_style(ButtonStyle::Tinted(ui::TintColor::Accent))
-                            .tooltip(ui::Tooltip::text("Ignore leading and trailing whitespace. Turn off to revert individual changes."))
-                            .disabled(self.pending.is_some())
-                            .toggle_state(self.options.ignore_edges)
-                            .on_click(cx.listener(|this, _, window, cx| this.toggle_display(false, window, cx))))
-                        .child(IconButton::new("toggle-split", icon)
-                            .disabled(self.pending.is_some())
-                            .aria_label(label)
-                            .tooltip(ui::Tooltip::text(label)).on_click(
-                            cx.listener(|this, _, window, cx| {
-                                if let Some(view) = &this.view {
-                                    let split = view.update(cx, |editor, cx| {
-                                        editor.toggle_split(&editor::ToggleSplitDiff, window, cx);
-                                        editor.diff_view_style() == settings::DiffViewStyle::Split
-                                    });
-                                    this.options.split = Some(split);
-                                    this.browser.update(cx, |browser, cx| {
-                                        browser.comparison.split = Some(split);
-                                        browser.persist_draft(cx);
-                                    }).log_err();
-                                    cx.notify();
-                                }
-                            }),
-                        ))
-                    })
-                    .when(count > 0, |bar| {
-                        bar.child(IconButton::new("previous", IconName::ChevronUp)
-                            .aria_label("Previous change")
-                            .tooltip(ui::Tooltip::text("Previous change")).on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.navigate_change((this.index + count - 1) % count, window, cx)
-                            }),
-                        ))
-                        .child(
-                            Label::new(format!("{} / {count}", self.index + 1))
-                                .size(LabelSize::Small),
-                        )
-                        .child(IconButton::new("next", IconName::ChevronDown)
-                            .aria_label("Next change")
-                            .tooltip(ui::Tooltip::text("Next change")).on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.navigate_change((this.index + 1) % count, window, cx)
-                            }),
-                        ))
-                        .when(self.data.editable && !self.options.ignore_edges, |bar| {
-                            bar.child(
-                                Button::new("revert", "Revert Change…")
-                                    .style(ButtonStyle::Outlined)
-                                    .label_size(LabelSize::Small)
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| this.revert(window, cx)),
-                                    )
-                                    .disabled(self.pending.is_some()),
-                            )
-                        })
-                    })
-                    .when(undo, |bar| {
-                        bar.child(
-                            IconButton::new("undo-hunk", IconName::Undo)
-                                .aria_label("Undo hunk revert")
-                                .tooltip(ui::Tooltip::text("Undo hunk revert…"))
-                                .disabled(self.pending.is_some())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let row = crate::tree::Row::path(this.data.path.clone(), None, false, 0, false);
-                                    this.browser.update(cx, |browser, cx| browser.command(crate::commands::Command::Undo, Some(row), window, cx)).log_err();
-                                })),
-                        )
-                    })
-                    .when(!folder && self.properties.count > 0, |bar| {
-                        bar.child(
-                            Button::new("properties", "Properties…").label_size(LabelSize::Small).on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.browser
-                                        .update(cx, |browser, cx| {
-                                            browser.ask(
-                                                Form::new("Property Changes", "Close")
-                                                    .detail(this.properties.detail()),
-                                                window,
-                                                cx,
-                                                |_, _, _, _| Ok(()),
-                                            )
-                                        })
-                                        .log_err();
-                                },
-                            )),
-                        )
-                    })
-                    .when(!folder, |bar| bar.child(
-                        IconButton::new("jump-to-source", IconName::ArrowUpRight)
-                            .aria_label("Jump to source")
-                            .tooltip(ui::Tooltip::text("Jump to source"))
-                            .disabled(self.pending.is_some() || self.browser.upgrade().is_none())
-                            .on_click(cx.listener(|this, _, window, cx| this.jump_to_source(window, cx))),
-                    )),
+                    .children(self.options_menu(folder, cx)),
             )
-            .when(!self.data.note.is_empty(), |body| {
-                body.child(
-                    div().px_2().child(
-                        Label::new(self.data.note.clone())
-                            .color(Color::Muted)
-                            .size(LabelSize::Small),
-                    ),
-                )
-            })
             .child(
                 div()
+                    .debug_selector(|| "svn-diff-body".into())
                     .w_full()
                     .flex_1()
                     .min_h_0()
@@ -1921,7 +2048,7 @@ fn single_views_preserve_spaces_and_skip_unused_images() -> Result<()> {
         let Preview::Text(text) = prepare(&data, options).preview else {
             anyhow::bail!("Expected plain text")
         };
-        assert!(text.before.is_none());
+        assert_eq!(text.before.as_deref(), data.before.is_none().then_some(""));
         assert_eq!(text.after, "  unchanged  \n");
     }
     let png = |value| -> Result<Vec<u8>> {
@@ -1966,15 +2093,37 @@ fn image_dimensions_and_unavailable_previews() {
     };
     let image = prepare(&data, ViewOptions::default());
     assert!(matches!(image.preview, Preview::File));
-    assert_eq!(image.info, "Cannot decode image · 2 B → 2 B · Unchanged");
+    assert_eq!(size_change(&data), "2 B → 2 B");
     data.path = "asset.bin".into();
     data.after = Some(vec![0, 2, 3]);
     let asset = prepare(&data, ViewOptions::default());
     assert!(matches!(asset.preview, Preview::File));
-    assert_eq!(
-        asset.info,
-        "Binary file · No text preview · 2 B → 3 B · Changed"
-    );
+    assert_eq!(size_change(&data), "2 B → 3 B");
+    data.before = None;
+    data.after = Some(vec![0; 1234]);
+    assert_eq!(size_change(&data), "— → 1,234 B");
+}
+
+#[test]
+fn only_changes_in_encoding_are_reported() {
+    let mut data = svn::Diff {
+        path: "preview.txt".into(),
+        before: Some(b"one\r\n".to_vec()),
+        after: Some(b"two\n".to_vec()),
+        ..Default::default()
+    };
+    let encoding = |diff: &svn::Diff| {
+        prepare(diff, ViewOptions::default())
+            .summary
+            .encoding_change
+    };
+    assert_eq!(encoding(&data), None);
+    data.after = Some(b"\xef\xbb\xbftwo\n".to_vec());
+    assert_eq!(encoding(&data).as_deref(), Some("UTF-8 → UTF-8 BOM"));
+    data.before = None;
+    assert_eq!(encoding(&data), None);
+    data.before = data.after.take();
+    assert_eq!(encoding(&data), None);
 }
 
 #[cfg(test)]
@@ -2058,6 +2207,120 @@ fn images_share_the_same_scale_and_never_exceed_native_pixels(cx: &mut gpui::Tes
 
 #[cfg(test)]
 #[gpui::test]
+async fn new_file_lines_and_binary_summary(cx: &mut gpui::TestAppContext) {
+    let result = exercise_file_previews(cx).await;
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[cfg(test)]
+async fn exercise_file_previews(cx: &mut gpui::TestAppContext) -> Result<()> {
+    crate::tests::init_test(cx);
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("previews");
+    crate::tests::create_wc(&root)?;
+    let fs = fs::FakeFs::new(cx.executor());
+    fs.insert_tree(
+        &root,
+        serde_json::json!({"new.txt":"new", "asset.bin":"binary"}),
+    )
+    .await;
+    let project = Project::test(fs, [root.as_path()], cx).await;
+    let (multi, cx) = cx.add_window_view(|window, cx| {
+        window.activate_window();
+        MultiWorkspace::test_new(project, window, cx)
+    });
+    cx.run_until_parked();
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    let browser = workspace
+        .read_with(cx, |workspace, cx| {
+            workspace.panel::<SvnPanel>(cx)?.read(cx).current_browser()
+        })
+        .context("Missing SVN browser")?;
+    let compare = |data: svn::Diff, options: ViewOptions, cx: &mut gpui::VisualTestContext| {
+        browser.update_in(cx, |browser, window, cx| {
+            browser.comparison = options;
+            open(
+                browser,
+                Operation::Diff {
+                    comparison: svn::Comparison::Working(data.path.clone()),
+                    limit: svn::MAX_DIFF_LIMIT,
+                },
+                data,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        workspace
+            .read_with(cx, |workspace, cx| workspace.active_item_as::<DiffView>(cx))
+            .context("Missing comparison")
+    };
+    for (text, label, lines, context) in [
+        ("  first  \r\n\r\n最終行", "Working copy", 3, false),
+        ("  one  \ntwo\n", "Unsaved editor", 2, true),
+        ("", "Working copy", 0, false),
+    ] {
+        let item = compare(
+            svn::Diff {
+                path: root.join("new.txt"),
+                before_label: "New file".into(),
+                after_label: label.into(),
+                after: Some(text.as_bytes().to_vec()),
+                ..Default::default()
+            },
+            ViewOptions {
+                split: Some(false),
+                context_only: context,
+                ignore_edges: context,
+                ..Default::default()
+            },
+            cx,
+        )?;
+        item.read_with(cx, |item, cx| -> Result<()> {
+            assert!(!item.single);
+            assert_eq!((item.summary.added, item.summary.removed), (lines, 0));
+            let view = item.view.as_ref().context("Missing text editor")?.read(cx);
+            let snapshot = view.rhs_editor().read(cx).buffer().read(cx).snapshot(cx);
+            let added = snapshot
+                .row_infos(Default::default())
+                .filter(|row| {
+                    row.diff_status
+                        .is_some_and(|status| status.kind == buffer_diff::DiffHunkStatusKind::Added)
+                })
+                .count();
+            assert_eq!(added, lines);
+            Ok(())
+        })?;
+        assert!(cx.debug_bounds("svn-revert-hunk-0").is_none());
+    }
+    compare(
+        svn::Diff {
+            path: root.join("asset.bin"),
+            before: Some(vec![0, 1]),
+            after: Some(vec![0, 2, 3]),
+            ..Default::default()
+        },
+        ViewOptions::default(),
+        cx,
+    )?;
+    for (width, height) in [(960., 540.), (451., 737.)] {
+        cx.simulate_resize(gpui::size(px(width), px(height)));
+        cx.run_until_parked();
+        let body = cx
+            .debug_bounds("svn-diff-body")
+            .context("Missing comparison area")?;
+        let summary = cx
+            .debug_bounds("svn-binary-summary")
+            .context("Missing binary summary")?;
+        assert!((summary.center().x - body.center().x).abs() <= px(1.));
+        assert!((summary.center().y - body.center().y).abs() <= px(1.));
+        assert!(cx.debug_bounds("svn-diff-menu").is_none());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[gpui::test]
 async fn compare_selective_context_and_inline_revert(cx: &mut gpui::TestAppContext) {
     let result = exercise_inline_changes(cx).await;
     assert!(result.is_ok(), "{result:?}");
@@ -2121,11 +2384,17 @@ async fn exercise_inline_changes(cx: &mut gpui::TestAppContext) -> Result<()> {
     let view = item
         .read_with(cx, |item, _| item.view.clone())
         .context("Missing editor")?;
+    item.read_with(cx, |item, cx| {
+        assert_eq!(item.tab_content_text(0, cx), "Changes");
+        assert_eq!(item.tab_content_text(2, cx), "Changes");
+        assert_eq!((item.summary.added, item.summary.removed), (3, 3));
+    });
     let verify_ranges = |cx: &mut gpui::VisualTestContext| -> Result<()> {
         item.read_with(cx, |item, cx| {
             let view = view.read(cx);
             for side in std::iter::once(view.rhs_editor()).chain(view.lhs_editor()) {
                 let snapshot = side.read(cx).buffer().read(cx).snapshot(cx);
+                assert!(!snapshot.show_headers());
                 let indices = snapshot
                     .diff_hunks()
                     .map(|hunk| item.hunk_index(side, hunk.multi_buffer_range, cx))
@@ -2156,6 +2425,13 @@ async fn exercise_inline_changes(cx: &mut gpui::TestAppContext) -> Result<()> {
         cx.run_until_parked();
         Ok(())
     };
+    let body = cx
+        .debug_bounds("svn-diff-body")
+        .context("Missing editor bounds")?;
+    let revert = cx
+        .debug_bounds("svn-revert-hunk-0")
+        .context("Missing gutter button")?;
+    assert!(revert.left() >= body.left() && revert.right() < body.left() + px(48.));
     click("svn-expand-below-0", cx)?;
     item.read_with(cx, |item, cx| {
         assert_eq!(item.hidden_context(0, cx), (true, false));
@@ -2189,10 +2465,36 @@ async fn exercise_inline_changes(cx: &mut gpui::TestAppContext) -> Result<()> {
     cx.run_until_parked();
     item.read_with(cx, |item, _| {
         assert!(item.options.context_only && !item.options.ignore_edges);
+        assert_eq!((item.summary.added, item.summary.removed), (2, 2));
         assert_eq!(
             item.test_snapshot(),
             (2, after.replace("変更", "row 055").as_bytes())
         );
     });
+    click("svn-diff-menu", cx)?;
+    browser.update(cx, |browser, _| -> Result<()> {
+        let change = browser.undo.last().context("Missing undo entry")?;
+        browser.undo.push(Arc::new(crate::browser::UndoChange {
+            path: change.path.clone(),
+            expected: change.expected.clone(),
+            restore: b"different change".to_vec(),
+        }));
+        Ok(())
+    })?;
+    click("MENU_ITEM-Undo Hunk Revert…", cx)?;
+    assert!(workspace.read_with(cx, |workspace, cx| {
+        workspace.active_modal::<dialog::Dialog>(cx).is_none()
+    }));
+    assert_eq!(
+        browser.read_with(cx, |browser, _| browser.last_message.clone()),
+        "This undo is no longer available."
+    );
+    click("svn-diff-menu", cx)?;
+    click("MENU_ITEM-Changes Only", cx)?;
+    assert!(!item.read_with(cx, |item, _| item.options.context_only));
+    click("svn-diff-menu", cx)?;
+    click("MENU_ITEM-Ignore Edge Whitespace", cx)?;
+    assert!(item.read_with(cx, |item, _| item.options.ignore_edges));
+    assert!(cx.debug_bounds("svn-revert-hunk-0").is_none());
     Ok(())
 }

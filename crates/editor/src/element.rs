@@ -4833,9 +4833,7 @@ impl EditorElement {
 
     fn layout_diff_hunk_controls(
         &self,
-        snapshot: &EditorSnapshot,
-        row_range: Range<DisplayRow>,
-        row_infos: &[RowInfo],
+        gutter: &Gutter,
         text_hitbox: &Hitbox,
         newest_cursor_row: Option<DisplayRow>,
         own_cursor_bounds: &[(DisplayRow, Bounds<Pixels>)],
@@ -4849,7 +4847,8 @@ impl EditorElement {
         editor: Entity<Editor>,
         window: &mut Window,
         cx: &mut App,
-    ) -> (Vec<AnyElement>, Vec<(DisplayRow, Bounds<Pixels>)>) {
+    ) -> (DiffHunkControls, Vec<(DisplayRow, Bounds<Pixels>)>) {
+        let row_range = &gutter.range;
         let diff_hunk_renderer = editor.read(cx).diff_hunk_renderer();
         let hovered_diff_hunk_row = editor.read(cx).hovered_diff_hunk_row;
         let pixels_per_row = ScrollPixelOffset::from(line_height);
@@ -4866,7 +4865,7 @@ impl EditorElement {
             .collect::<Vec<_>>();
 
         let active_rows = [hovered_diff_hunk_row, newest_cursor_row];
-        let mut controls = vec![];
+        let mut controls = DiffHunkControls::default();
         let mut control_bounds = vec![];
 
         for (hunk, _) in display_hunks {
@@ -4892,7 +4891,8 @@ impl EditorElement {
                     display_row_range.start.0.saturating_sub(row_range.start.0) as usize;
                 let visible_row_count = display_row_range.end.min(row_range.end).0
                     - display_row_range.start.max(row_range.start).0;
-                if !row_infos
+                if !gutter
+                    .row_infos
                     .iter()
                     .skip(first_visible_row_ix)
                     .take(visible_row_count as usize)
@@ -4921,6 +4921,22 @@ impl EditorElement {
                     .iter()
                     .any(|row| row.is_some_and(|row| display_row_range.contains(&row)))
                 {
+                    let first_row = display_row_range
+                        .start
+                        .max(DisplayRow(visible_rows.start.ceil() as u32));
+                    if first_row < display_row_range.end
+                        && let Some(button) = diff_hunk_renderer.render_gutter_control(
+                            display_row_range.start.0,
+                            multi_buffer_range.clone(),
+                            &editor,
+                            cx,
+                        )
+                    {
+                        controls
+                            .gutter
+                            .push(gutter.prepaint_button(button, first_row, window, cx));
+                    }
+
                     let Some(hunk_controls) = diff_hunk_renderer.render_hunk_controls(
                         display_row_range.start.0,
                         status,
@@ -4949,7 +4965,7 @@ impl EditorElement {
                         &cursor_rows,
                         previous_hunk_end,
                         next_hunk_start,
-                        |row| snapshot.is_block_line(row),
+                        |row| gutter.snapshot.is_block_line(row),
                     ) else {
                         continue;
                     };
@@ -4989,7 +5005,7 @@ impl EditorElement {
                     window.with_absolute_element_offset(gpui::Point::new(x, y), |window| {
                         element.prepaint(window, cx)
                     });
-                    controls.push(element);
+                    controls.inline.push(element);
                 }
             }
         }
@@ -5698,6 +5714,9 @@ impl EditorElement {
 
         if let Some(diff_review_button) = layout.diff_review_button.as_mut() {
             diff_review_button.paint(window, cx);
+        }
+        for button in &mut layout.diff_hunk_controls.gutter {
+            button.paint(window, cx);
         }
     }
 
@@ -6742,7 +6761,7 @@ impl EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        for mut diff_hunk_control in layout.diff_hunk_controls.drain(..) {
+        for mut diff_hunk_control in layout.diff_hunk_controls.inline.drain(..) {
             diff_hunk_control.paint(window, cx);
         }
     }
@@ -7071,6 +7090,12 @@ impl EditorElement {
             }
         });
     }
+}
+
+#[derive(Default)]
+struct DiffHunkControls {
+    inline: Vec<AnyElement>,
+    gutter: Vec<AnyElement>,
 }
 
 struct Gutter<'a> {
@@ -8766,8 +8791,25 @@ impl Element for EditorElement {
                         .unwrap_or(em_advance);
                     let glyph_grid_cell = size(em_advance, line_height);
 
-                    let gutter_dimensions =
+                    let mut gutter_dimensions =
                         snapshot.gutter_dimensions(font_id, font_size, style, window, cx);
+                    if self
+                        .editor
+                        .read(cx)
+                        .diff_hunk_renderer
+                        .as_ref()
+                        .is_some_and(|renderer| renderer.has_gutter_control(cx))
+                    {
+                        let required = Self::gutter_strip_width(line_height, cx)
+                            + gutter_dimensions
+                                .git_blame_entries_width
+                                .unwrap_or_default()
+                            + IconSize::Small.square(window, cx)
+                            + px(4.);
+                        let extra = (required - gutter_dimensions.left_padding).max(Pixels::ZERO);
+                        gutter_dimensions.left_padding += extra;
+                        gutter_dimensions.width += extra;
+                    }
                     let text_width = bounds.size.width - gutter_dimensions.width;
 
                     let settings = EditorSettings::get_global(cx);
@@ -10146,12 +10188,10 @@ impl Element for EditorElement {
 
                     let (diff_hunk_controls, diff_hunk_control_bounds) =
                         if is_read_only && self.editor.read(cx).diff_hunk_renderer.is_none() {
-                            (vec![], vec![])
+                            (DiffHunkControls::default(), vec![])
                         } else {
                             self.layout_diff_hunk_controls(
-                                &snapshot,
-                                start_row..end_row,
-                                &row_infos,
+                                &gutter,
                                 &text_hitbox,
                                 current_selection_head,
                                 &own_cursor_bounds,
@@ -10451,7 +10491,7 @@ pub struct EditorLayout {
     diff_review_button: Option<AnyElement>,
     crease_toggles: Vec<Option<AnyElement>>,
     expand_toggles: Vec<Option<(AnyElement, gpui::Point<Pixels>)>>,
-    diff_hunk_controls: Vec<AnyElement>,
+    diff_hunk_controls: DiffHunkControls,
     crease_trailers: Vec<Option<CreaseTrailerLayout>>,
     edit_prediction_popover: Option<AnyElement>,
     mouse_context_menu: Option<AnyElement>,

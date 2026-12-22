@@ -153,7 +153,30 @@ struct SplitLhsDiffHunkRenderer {
     splittable: WeakEntity<SplittableEditor>,
 }
 
+impl SplitLhsDiffHunkRenderer {
+    fn renderer(&self, cx: &App) -> Option<Arc<dyn DiffHunkRenderer>> {
+        let splittable = self.splittable.upgrade()?;
+        Some(splittable.read(cx).rhs_editor.read(cx).diff_hunk_renderer())
+    }
+}
+
 impl DiffHunkRenderer for SplitLhsDiffHunkRenderer {
+    fn has_gutter_control(&self, cx: &App) -> bool {
+        self.renderer(cx)
+            .is_some_and(|renderer| renderer.has_gutter_control(cx))
+    }
+
+    fn render_gutter_control(
+        &self,
+        row: u32,
+        hunk_range: Range<Anchor>,
+        editor: &Entity<Editor>,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        self.renderer(cx)?
+            .render_gutter_control(row, hunk_range, editor, cx)
+    }
+
     fn render_hunk_controls(
         &self,
         row: u32,
@@ -164,17 +187,20 @@ impl DiffHunkRenderer for SplitLhsDiffHunkRenderer {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        let splittable = self.splittable.upgrade()?;
-        let renderer = splittable.read(cx).rhs_editor.read(cx).diff_hunk_renderer();
-        renderer.render_hunk_controls(row, status, hunk_range, is_created_file, editor, window, cx)
+        self.renderer(cx)?.render_hunk_controls(
+            row,
+            status,
+            hunk_range,
+            is_created_file,
+            editor,
+            window,
+            cx,
+        )
     }
 
     fn render_hunk_as_staged(&self, status: &DiffHunkStatus, cx: &App) -> bool {
-        let Some(splittable) = self.splittable.upgrade() else {
-            return false;
-        };
-        let renderer = splittable.read(cx).rhs_editor.read(cx).diff_hunk_renderer();
-        renderer.render_hunk_as_staged(status, cx)
+        self.renderer(cx)
+            .is_some_and(|renderer| renderer.render_hunk_as_staged(status, cx))
     }
 }
 
