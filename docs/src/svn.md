@@ -38,7 +38,7 @@ Open **…** on the toolbar to toggle **Changes Only** or **Ignore Edge Whitespa
 
 To restore a change from `BASE`, save the file, hover over the change and choose the revert icon to the left of the line numbers. Confirm the revert. Zed verifies the file before writing. To undo it, choose **Undo** in the notification or **Undo Hunk Revert** from the **…** menu or SVN panel. The editor gutter uses SVN changes for eligible files without a Git repository.
 
-For images, compare both versions side by side, overlay them, drag the divider in **Swipe** or show the difference for equal dimensions. Zed fits both versions at the same scale, up to their original size. For binary files without a preview, the center of the view shows the old and new sizes in bytes.
+For images, compare both versions side by side, overlay them, drag the divider in **Swipe** or show the difference for equal dimensions. Zed fits both versions at the same scale, up to their original size. For binary files without a preview, the center of the view shows the old and new sizes in B, KB, MB, or larger units.
 
 ## Update and explore history {#update-and-history}
 

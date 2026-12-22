@@ -234,15 +234,29 @@ fn encoding(file: &svn::TextFile) -> String {
     )
 }
 
+fn binary_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64;
+    for unit in ["KB", "MB", "GB", "TB", "PB", "EB"] {
+        value /= 1024.0;
+        if value < 1023.5 {
+            let rounded = (value * 10.0).round() / 10.0;
+            return if rounded < 100.0 {
+                format!("{rounded} {unit}")
+            } else {
+                format!("{value:.0} {unit}")
+            };
+        }
+    }
+    format!("{bytes} B")
+}
+
 fn size_change(diff: &svn::Diff) -> String {
     let size = |file: Option<&[u8]>| {
-        file.map(|bytes| {
-            format!(
-                "{} B",
-                ui::utils::format_number_with_commas(bytes.len() as u128)
-            )
-        })
-        .unwrap_or_else(|| "—".into())
+        file.map(|bytes| binary_size(bytes.len()))
+            .unwrap_or_else(|| "—".into())
     };
     format!(
         "{} → {}",
@@ -2133,7 +2147,10 @@ fn image_dimensions_and_unavailable_previews() {
     assert_eq!(size_change(&data), "2 B → 3 B");
     data.before = None;
     data.after = Some(vec![0; 1234]);
-    assert_eq!(size_change(&data), "— → 1,234 B");
+    assert_eq!(size_change(&data), "— → 1.2 KB");
+    assert_eq!(binary_size(11_950), "11.7 KB");
+    assert_eq!(binary_size(1024 * 1024), "1 MB");
+    assert_eq!(binary_size(3 * 1024 * 1024 * 1024), "3 GB");
 }
 
 #[test]
