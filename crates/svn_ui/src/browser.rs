@@ -31,6 +31,7 @@ pub struct Repository {
     pub job: Option<Arc<Job>>,
     pub writing: bool,
     pub refreshing: bool,
+    pub background_refresh: bool,
     refresh_succeeded: bool,
     pub activity: String,
     pub last_remote: Option<u64>,
@@ -61,6 +62,7 @@ impl Repository {
             job: None,
             writing: false,
             refreshing: false,
+            background_refresh: false,
             refresh_succeeded: false,
             activity: String::new(),
             last_remote: None,
@@ -139,7 +141,15 @@ impl Repository {
                 }
             }
         }
-        self.version += 1;
+        if !self.background_refresh
+            || self.version == 0
+            || self.snapshot.checked_millis.is_some() != snapshot.checked_millis.is_some()
+            || self.snapshot.info != snapshot.info
+            || self.snapshot.incoming != snapshot.incoming
+            || self.snapshot.entries != snapshot.entries
+        {
+            self.version += 1;
+        }
         self.snapshot = snapshot;
     }
 
@@ -352,6 +362,9 @@ pub struct Browser {
     periodic: Task<()>,
     tick: Task<()>,
     pending_refresh: bool,
+    pending_manual_refresh: bool,
+    background_refresh: bool,
+    last_refresh_error: Option<String>,
     pending_remote: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -480,7 +493,8 @@ impl Browser {
                 if repository.read(cx).job.is_none()
                     && let Some(pending) = this.pending_command.take()
                 {
-                    if pending.row.is_none()
+                    if pending.command != Command::Update
+                        && pending.row.is_none()
                         && (pending.checked != this.checked
                             || pending.locks != this.lock_selection
                             || pending.stash != this.stash_checked
@@ -690,6 +704,9 @@ impl Browser {
             periodic: Task::ready(()),
             tick: Task::ready(()),
             pending_refresh: false,
+            pending_manual_refresh: false,
+            background_refresh: false,
+            last_refresh_error: None,
             pending_remote: false,
             _subscriptions: subscriptions,
         }
@@ -851,6 +868,12 @@ impl Browser {
     }
 
     pub fn message(&mut self, error: bool, message: String, cx: &mut Context<Self>) {
+        if self.background_refresh && error {
+            if self.last_refresh_error.as_ref() == Some(&message) {
+                return;
+            }
+            self.last_refresh_error = Some(message.clone());
+        }
         if self.active && error && self.last_message != message {
             let first_line = message.lines().next().unwrap_or_default();
             let text = format!(
@@ -992,7 +1015,7 @@ impl Browser {
         self.one_shot = true;
         self.sync_snapshot(window, cx);
         if self.repository.read(cx).job.is_none() {
-            self.refresh(false, window, cx);
+            self.scheduled_refresh(false, window, cx);
         }
     }
 
@@ -1074,7 +1097,7 @@ impl Browser {
         {
             self.pending_refresh = false;
             let remote = std::mem::take(&mut self.pending_remote);
-            self.refresh(remote, window, cx);
+            self.scheduled_refresh(remote, window, cx);
         } else {
             self.reload_visible_page(window, cx);
         }
@@ -1142,7 +1165,7 @@ impl Browser {
                                 return Some(interval - elapsed);
                             }
                         }
-                        this.refresh(true, window, cx);
+                        this.scheduled_refresh(true, window, cx);
                         Some(interval)
                     }) else {
                         return;
@@ -1161,15 +1184,27 @@ impl Browser {
             this.update_in(cx, |this, window, cx| {
                 if this.active {
                     let remote = std::mem::take(&mut this.pending_remote);
-                    this.refresh(remote, window, cx);
+                    this.scheduled_refresh(remote, window, cx);
                 }
             })
             .ok();
         });
     }
 
+    fn scheduled_refresh(&mut self, remote: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_command.is_some() || self.repository.read(cx).job.is_some() {
+            self.pending_refresh = true;
+            self.pending_remote |= remote;
+            return;
+        }
+        self.background_refresh = !std::mem::take(&mut self.pending_manual_refresh);
+        self.refresh(remote, window, cx);
+        self.background_refresh = false;
+    }
+
     pub fn refresh(&mut self, remote: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.repository.read(cx).job.is_some() {
+            self.pending_manual_refresh |= !self.background_refresh;
             self.pending_refresh = true;
             self.pending_remote |= remote;
             return;
@@ -1346,7 +1381,7 @@ impl Browser {
                         Err(error) => this.message(true, format!("Save failed. {error:#}"), cx),
                     }
                     if this.active {
-                        this.refresh(false, window, cx);
+                        this.scheduled_refresh(false, window, cx);
                     }
                 })
                 .log_err();
@@ -1552,6 +1587,7 @@ impl Browser {
             }
             let backend = repo.backend.clone().context("SVN backend unavailable")?;
             repo.job = Some(job.clone());
+            repo.background_refresh = self.background_refresh;
             repo.refreshing = matches!(
                 operation,
                 Operation::Status(StatusOptions {
@@ -1610,7 +1646,10 @@ impl Browser {
             cx.global_mut::<Registry>().begin_write(workspace_id);
         }
         let background = execute(backend, request, job, cx);
-        self.start_progress(cx);
+        let background_refresh = self.background_refresh;
+        if !background_refresh {
+            self.start_progress(cx);
+        }
         let handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             let mut result = background.await;
@@ -1653,6 +1692,10 @@ impl Browser {
                 } else if writing {
                     repo.invalidate();
                 }
+                if repo.background_refresh && !matches!(operation, Operation::Status(_)) {
+                    repo.refresh_succeeded = result.is_ok();
+                }
+                repo.background_refresh = false;
                 repo.job = None;
                 repo.writing = false;
                 repo.activity.clear();
@@ -1672,7 +1715,9 @@ impl Browser {
                             {
                                 this.close_committed_diffs(paths, window, cx);
                             }
-                            this.finish(operation, result, window, cx)
+                            this.background_refresh = background_refresh;
+                            this.finish(operation, result, window, cx);
+                            this.background_refresh = false;
                         })
                         .log_err();
                     })
@@ -1791,7 +1836,11 @@ impl Browser {
                         })
                     )
                 {
-                    self.refresh(false, window, cx);
+                    if self.pending_command.is_some() {
+                        self.pending_refresh = true;
+                    } else {
+                        self.refresh(false, window, cx);
+                    }
                 }
             }
             Ok(Reply::DiscardBackupFailed {
@@ -1816,7 +1865,10 @@ impl Browser {
             }
             Ok(Reply::Status(_)) => {
                 if let Operation::Status(options) = operation {
-                    if options.remote && !self.error {
+                    if options.remote {
+                        self.last_refresh_error = None;
+                    }
+                    if options.remote && !self.error && !self.background_refresh {
                         let count = self.repository.read(cx).locks.len();
                         self.message(
                             false,
@@ -1824,7 +1876,10 @@ impl Browser {
                             cx,
                         );
                     }
-                    if self.one_shot {
+                    if self.one_shot
+                        || self.pending_command.is_some()
+                        || self.repository.read(cx).job.is_some()
+                    {
                         return;
                     }
                     if self.reload_page.is_some() {
@@ -1990,11 +2045,15 @@ impl Browser {
                         || entries.last().is_none_or(|entry| entry.revision <= 0);
                     let mut tail = Vec::new();
                     if start == Revision::Head {
-                        self.log_revisions = Some((base_revision, last_changed));
+                        let revisions = Some((base_revision, last_changed));
+                        let changed = self.log_revisions != revisions;
+                        self.log_revisions = revisions;
                         if limit == 1 {
                             if entries.first() == self.log.first() {
-                                self.rebuild_from(0, true, cx);
-                            } else {
+                                if changed || !self.background_refresh {
+                                    self.rebuild_from(0, true, cx);
+                                }
+                            } else if self.pending_command.is_none() {
                                 self.load_log(self.log_path.clone(), Revision::Head, window, cx);
                             }
                             return;
@@ -2174,7 +2233,7 @@ impl Browser {
         }
         if writing {
             if self.monitoring() {
-                self.refresh(refresh_remote, window, cx);
+                self.scheduled_refresh(refresh_remote, window, cx);
             } else {
                 self.pending_refresh = true;
                 self.pending_remote |= refresh_remote;

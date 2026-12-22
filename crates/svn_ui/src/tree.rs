@@ -1285,7 +1285,7 @@ impl Browser {
         self.preview.cancel();
         let repo = self.repository.read(cx);
         if repo.job.is_some() {
-            if repo.refreshing || self.preview.running.is_some() {
+            if repo.refreshing || repo.background_refresh || self.preview.running.is_some() {
                 self.pending_page = Some(page);
             }
             return;
@@ -2356,10 +2356,11 @@ mod tests {
 impl Browser {
     fn operation_status(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let repo = self.repository.read(cx);
-        let cancelling = repo.job.as_ref().is_some_and(|job| job.cancelled());
+        let visible_job = repo.job.as_ref().filter(|_| !repo.background_refresh);
+        let cancelling = visible_job.is_some_and(|job| job.cancelled());
         let show_message = !self.last_message.is_empty()
-            && (repo.job.is_none() || !matches!(self.page, Page::Log | Page::Stashes));
-        let progress = repo.job.as_ref().map(|job| {
+            && (visible_job.is_none() || !matches!(self.page, Page::Log | Page::Stashes));
+        let progress = visible_job.map(|job| {
             let (done, total) = job.progress();
             if total > 0 {
                 format!("{} · {}%", repo.activity, done.saturating_mul(100) / total)
@@ -2572,7 +2573,10 @@ impl Browser {
                                         .trigger(
                                             Button::new("stash-menu", "Stash Actions")
                                                 .label_size(LabelSize::Small)
-                                                .disabled(self.repository.read(cx).job.is_some())
+                                                .disabled({
+                                                    let repo = self.repository.read(cx);
+                                                    repo.job.is_some() && !repo.background_refresh
+                                                })
                                                 .end_icon(Icon::new(IconName::ChevronDown)),
                                         )
                                         .menu(move |window, cx| {
@@ -2644,7 +2648,7 @@ impl Browser {
 impl Render for Browser {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let repo = self.repository.read(cx);
-        let busy = repo.job.is_some();
+        let busy = repo.job.is_some() && !repo.background_refresh;
         let block_navigation = busy && !repo.refreshing && self.preview.running.is_none();
         let revision = repo.snapshot.info.revision;
         let title = format!("SVN · {}", self.name());
@@ -2701,7 +2705,7 @@ impl Render for Browser {
                             } else {
                                 "Update the working copy to HEAD"
                             }))
-                            .disabled(busy)
+                            .disabled(busy && !repo.refreshing)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.command(Command::Update, None, window, cx)
                             })),

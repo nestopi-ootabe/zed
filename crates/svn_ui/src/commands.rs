@@ -787,7 +787,7 @@ impl Browser {
         cx: &mut Context<Self>,
     ) {
         if self.active
-            && self.repository.read(cx).refreshing
+            && (self.repository.read(cx).refreshing || self.repository.read(cx).background_refresh)
             && !matches!(
                 command,
                 Command::Cancel
@@ -803,13 +803,21 @@ impl Browser {
                     | Command::GlobalIgnores
             )
         {
+            if command == Command::Update
+                && self
+                    .pending_command
+                    .as_ref()
+                    .is_some_and(|pending| pending.command == Command::Update)
+            {
+                return;
+            }
             if self.pending_command.is_some() {
                 self.message(
                     true,
                     "A command is already waiting for the refresh.".into(),
                     cx,
                 );
-            } else if command != Command::Refresh {
+            } else if command != Command::Refresh || self.repository.read(cx).background_refresh {
                 self.pending_command = Some(browser::PendingCommand {
                     commit_message: (command == Command::Commit)
                         .then(|| self.commit.read(cx).text(cx)),
