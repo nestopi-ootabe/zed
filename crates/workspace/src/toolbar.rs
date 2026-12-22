@@ -132,6 +132,7 @@ impl Render for Toolbar {
                     h_flex()
                         .items_start()
                         .justify_between()
+                        .when(!has_left_items, |this| this.justify_end())
                         .gap(DynamicSpacing::Base08.rems(cx))
                         .when(has_left_items, |this| {
                             this.child(
